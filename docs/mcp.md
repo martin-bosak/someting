@@ -23,6 +23,7 @@ There are two supported transports:
 - `check_site_health`: probe a site over its configured healthcheck path.
 - `get_backup_status`: list on-server backup files and backup log tail.
 - `get_observability_summary`: aggregate health, deploy failures, runtime stats, and traffic.
+- `get_monitoring_snapshot`: host CPU/RAM/disk, per-site visitors, hits over time, and container stats.
 
 Many additional tools also exist for storage, deploy auth, database provisioning, site deletion, and metadata updates. Run `platform_status` or inspect `src/mcpServer.ts` for the full surface.
 

@@ -102,7 +102,7 @@ Add Loki or another log stack only after disk and memory usage are well understo
 - Failed health checks after deploy attempt to restore the previous release automatically.
 - Retained releases can also be rolled back manually from the site detail page.
 - Optional `ALERT_WEBHOOK_URL` sends best-effort JSON alerts for deploy failures, unhealthy rollbacks, and stale backups.
-- `/admin/backups` and `/admin/observability` surface backup freshness and runtime health without destructive restore buttons.
+- `/admin/backups`, `/admin/observability`, and `/admin/monitoring` surface backup freshness, runtime health, and live host/traffic metrics without destructive restore buttons.
 
 ## Database Isolation
 

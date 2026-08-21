@@ -33,6 +33,7 @@ import {
   rollbackSiteBySlug,
   checkSiteHealth,
 } from "./platform.js";
+import { getMonitoringSnapshot } from "./monitoring.js";
 
 export function createMcpServer() {
   const server = new McpServer({
@@ -504,6 +505,16 @@ export function createMcpServer() {
       description: "Aggregate unhealthy sites, failed deployments, runtime stats, backup freshness, and recent visit totals.",
     },
     async () => text(await getObservabilitySummary()),
+  );
+
+  server.registerTool(
+    "get_monitoring_snapshot",
+    {
+      title: "Get monitoring snapshot",
+      description:
+        "Host CPU, RAM, disk, load, swap; per-site unique visitors and hits over time; container stats; Postgres size; backup freshness.",
+    },
+    async () => text(await getMonitoringSnapshot()),
   );
 
   return server;
