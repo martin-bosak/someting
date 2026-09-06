@@ -1,5 +1,8 @@
 import { z } from "zod";
 
+const optionalNonEmpty = (schema: z.ZodString) =>
+  z.preprocess((value) => (value === "" ? undefined : value), schema.optional());
+
 const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(3000),
   DATABASE_URL: z.string().url(),
@@ -12,11 +15,15 @@ const envSchema = z.object({
   WEDOS_WAPI_USER: z.string().optional(),
   WEDOS_WAPI_PASSWORD: z.string().optional(),
   WEDOS_A_RECORD_IP: z.string().optional(),
+  // "Identifier" and "Secret key" from the Active24 customer center; they
+  // authenticate against rest.active24.cz (not api.active24.com, which wants a
+  // Bearer token and rejects this pair with TOKEN_INVALID).
   ACTIVE24_API_ID: z.string().optional(),
   ACTIVE24_API_SECRET: z.string().optional(),
+  ACTIVE24_API_BASE: optionalNonEmpty(z.string().url()),
   ACTIVE24_A_RECORD_IP: z.string().optional(),
-  GITHUB_WEBHOOK_SECRET: z.string().min(16).optional(),
-  ALERT_WEBHOOK_URL: z.string().url().optional(),
+  GITHUB_WEBHOOK_SECRET: optionalNonEmpty(z.string().min(16)),
+  ALERT_WEBHOOK_URL: optionalNonEmpty(z.string().url()),
   BACKUP_DIR: z.string().min(1).default("/srv/hosting/backups"),
   MANAGEMENT_HOST: z.string().min(1).default("localhost"),
 });

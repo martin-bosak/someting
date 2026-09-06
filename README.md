@@ -147,7 +147,8 @@ See [docs/github-webhooks.md](docs/github-webhooks.md).
 - **Rollback:** site detail pages list retained releases and offer one-click rollback.
 - **Health checks:** after deploy/recreate/rollback, Someting probes `http://site-<slug>:8080<healthcheck_path>` from the control plane.
 - **Backups:** `/admin/backups` shows on-server Postgres dumps and backup log output (read-only).
-- **Observability:** `/admin/observability` aggregates unhealthy sites, failed deploys, container usage, and traffic.
+- **Databases:** `/admin/databases` browses non-system Postgres databases, schemas, tables, and row previews (read-only).
+- **Observability:** `/admin/observability` aggregates unhealthy sites, failed deploys, container usage, traffic, and database size/table/row charts.
 - **Alerts:** set optional `ALERT_WEBHOOK_URL` to receive JSON notifications for deploy/health/backup issues.
 
 ## Private Repositories

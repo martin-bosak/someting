@@ -5,6 +5,8 @@ export type DnsProvider = "wedos" | "active24";
 export type DnsProviderMeta = {
   id: DnsProvider;
   label: string;
+  /** Short name used in activity-log lines. */
+  logLabel: string;
   endpoint: string;
   tone: "mint" | "peach" | "lavender" | "sky" | "rose";
   hint: string;
@@ -16,6 +18,7 @@ export const DNS_PROVIDERS: DnsProviderMeta[] = [
   {
     id: "wedos",
     label: "WEDOS (WAPI)",
+    logLabel: "Wedos",
     endpoint: "/admin/dns/wedos/a-record",
     tone: "mint",
     hint: "Adds a 3rd-level <code>A</code> record via WEDOS WAPI, then commits the zone.",
@@ -23,6 +26,7 @@ export const DNS_PROVIDERS: DnsProviderMeta[] = [
   {
     id: "active24",
     label: "Active24",
+    logLabel: "Active24",
     endpoint: "/admin/dns/active24/a-record",
     tone: "peach",
     hint: "Adds a 3rd-level <code>A</code> record via the Active24 REST API.",

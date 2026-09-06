@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { mkdir, readdir, readFile, readlink, rm, stat, writeFile } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import pg from "pg";
 import { recordActivity, listActivity } from "./activityLog.js";
 import { sendAlert } from "./alerts.js";
 import { config } from "./config.js";
@@ -69,6 +70,47 @@ export type HealthCheckResult =
   | { ok: true; status: number }
   | { ok: false; status?: number; error: string };
 
+export type DatabaseInfo = {
+  name: string;
+  sizeBytes: number;
+  owner: string;
+};
+
+export type DatabaseTableInfo = {
+  schema: string;
+  name: string;
+  kind: string;
+  sizeBytes: number;
+  approxRows: number;
+};
+
+export type DatabaseOverview = {
+  name: string;
+  sizeBytes: number;
+  owner: string;
+  schemas: string[];
+  tables: DatabaseTableInfo[];
+  tableCount: number;
+  approxRows: number;
+};
+
+export type TablePreview = {
+  database: string;
+  schema: string;
+  table: string;
+  columns: string[];
+  rows: Array<Record<string, string | null>>;
+  limit: number;
+};
+
+export type DatabaseClusterStat = {
+  name: string;
+  sizeBytes: number;
+  owner: string;
+  tableCount: number;
+  approxRows: number;
+};
+
 export type ObservabilitySummary = {
   sites: SiteRow[];
   unhealthySites: SiteRow[];
@@ -83,7 +125,12 @@ export type ObservabilitySummary = {
   backup: BackupStatus;
   runtimeStats: SiteRuntimeStat[];
   visitTotals: Record<string, number>;
+  databaseStats: DatabaseClusterStat[];
 };
+
+const PG_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+const SYSTEM_DATABASES = new Set(["postgres", "template0", "template1"]);
+const PREVIEW_CELL_MAX = 200;
 
 export async function listPlatformState() {
   const [sites, domains, deployments, mailNotes] = await Promise.all([
@@ -398,6 +445,239 @@ export async function provisionDatabase(body: unknown) {
     database: name,
     connection_string: `postgres://${name}:${encodeURIComponent(password)}@${host}:${port}/${name}`,
   };
+}
+
+function assertPgIdent(value: string, label: string) {
+  if (!PG_IDENT_RE.test(value)) {
+    throw new Error(`Invalid ${label}: must match ${PG_IDENT_RE}`);
+  }
+}
+
+async function withDatabaseClient<T>(database: string, fn: (client: pg.Client) => Promise<T>): Promise<T> {
+  assertPgIdent(database, "database name");
+  if (SYSTEM_DATABASES.has(database)) {
+    throw new Error(`System database '${database}' is not available in Database Admin`);
+  }
+
+  const url = new URL(config.DATABASE_URL);
+  url.pathname = `/${database}`;
+  const client = new pg.Client({ connectionString: url.toString() });
+  await client.connect();
+  try {
+    return await fn(client);
+  } finally {
+    await client.end().catch(() => {});
+  }
+}
+
+async function mapWithConcurrency<T, R>(items: T[], concurrency: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  if (items.length === 0) {
+    return [];
+  }
+  const results: R[] = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (true) {
+      const index = next++;
+      if (index >= items.length) {
+        return;
+      }
+      results[index] = await fn(items[index]);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+export async function listDatabases(): Promise<DatabaseInfo[]> {
+  const result = await pool.query<{ name: string; size_bytes: string; owner: string }>(
+    `select d.datname as name,
+            pg_database_size(d.oid)::text as size_bytes,
+            pg_catalog.pg_get_userbyid(d.datdba) as owner
+     from pg_database d
+     where not d.datistemplate
+       and d.datname <> all($1::text[])
+     order by pg_database_size(d.oid) desc, d.datname`,
+    [[...SYSTEM_DATABASES]],
+  );
+
+  return result.rows.map((row) => ({
+    name: row.name,
+    sizeBytes: Number(row.size_bytes) || 0,
+    owner: row.owner,
+  }));
+}
+
+export async function getDatabaseOverview(name: string): Promise<DatabaseOverview> {
+  assertPgIdent(name, "database name");
+  const listed = await listDatabases();
+  const meta = listed.find((db) => db.name === name);
+  if (!meta) {
+    throw new Error(`Database '${name}' not found`);
+  }
+
+  return withDatabaseClient(name, async (client) => {
+    const schemasResult = await client.query<{ schema: string }>(
+      `select n.nspname as schema
+       from pg_namespace n
+       where n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast')
+         and n.nspname not like 'pg_temp%'
+         and n.nspname not like 'pg_toast_temp%'
+       order by n.nspname`,
+    );
+
+    const tablesResult = await client.query<{
+      schema: string;
+      name: string;
+      kind: string;
+      size_bytes: string;
+      approx_rows: string;
+    }>(
+      `select n.nspname as schema,
+              c.relname as name,
+              case c.relkind
+                when 'r' then 'table'
+                when 'p' then 'partitioned_table'
+                when 'v' then 'view'
+                when 'm' then 'materialized_view'
+                else c.relkind::text
+              end as kind,
+              coalesce(pg_total_relation_size(c.oid), 0)::text as size_bytes,
+              coalesce(s.n_live_tup, 0)::text as approx_rows
+       from pg_class c
+       join pg_namespace n on n.oid = c.relnamespace
+       left join pg_stat_user_tables s on s.relid = c.oid
+       where c.relkind in ('r', 'p', 'v', 'm')
+         and n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast')
+         and n.nspname not like 'pg_temp%'
+         and n.nspname not like 'pg_toast_temp%'
+       order by coalesce(pg_total_relation_size(c.oid), 0) desc, n.nspname, c.relname`,
+    );
+
+    const tables: DatabaseTableInfo[] = tablesResult.rows.map((row) => ({
+      schema: row.schema,
+      name: row.name,
+      kind: row.kind,
+      sizeBytes: Number(row.size_bytes) || 0,
+      approxRows: Number(row.approx_rows) || 0,
+    }));
+
+    return {
+      name: meta.name,
+      sizeBytes: meta.sizeBytes,
+      owner: meta.owner,
+      schemas: schemasResult.rows.map((row) => row.schema),
+      tables,
+      tableCount: tables.filter((table) => table.kind === "table" || table.kind === "partitioned_table").length,
+      approxRows: tables.reduce((sum, table) => sum + table.approxRows, 0),
+    };
+  });
+}
+
+export async function previewTable(
+  database: string,
+  schema: string,
+  table: string,
+  limit = 50,
+): Promise<TablePreview> {
+  assertPgIdent(database, "database name");
+  assertPgIdent(schema, "schema");
+  assertPgIdent(table, "table");
+  const rowLimit = Math.min(Math.max(1, Math.floor(limit) || 50), 100);
+
+  const listed = await listDatabases();
+  if (!listed.some((db) => db.name === database)) {
+    throw new Error(`Database '${database}' not found`);
+  }
+
+  return withDatabaseClient(database, async (client) => {
+    const exists = await client.query(
+      `select 1
+       from pg_class c
+       join pg_namespace n on n.oid = c.relnamespace
+       where n.nspname = $1
+         and c.relname = $2
+         and c.relkind in ('r', 'p', 'v', 'm')
+       limit 1`,
+      [schema, table],
+    );
+    if (exists.rowCount !== 1) {
+      throw new Error(`Relation ${schema}.${table} not found in ${database}`);
+    }
+
+    const sqlResult = await client.query<{ sql: string }>(
+      "select format('select * from %I.%I limit %s', $1::text, $2::text, $3::int) as sql",
+      [schema, table, rowLimit],
+    );
+    const preview = await client.query(sqlResult.rows[0].sql);
+    const columns = preview.fields.map((field) => field.name);
+    const rows = preview.rows.map((row) => {
+      const out: Record<string, string | null> = {};
+      for (const column of columns) {
+        const value = (row as Record<string, unknown>)[column];
+        if (value === null || value === undefined) {
+          out[column] = null;
+        } else if (typeof value === "string") {
+          out[column] = value.length > PREVIEW_CELL_MAX ? `${value.slice(0, PREVIEW_CELL_MAX)}…` : value;
+        } else if (value instanceof Date) {
+          out[column] = value.toISOString();
+        } else if (typeof value === "object") {
+          const json = JSON.stringify(value);
+          out[column] = json.length > PREVIEW_CELL_MAX ? `${json.slice(0, PREVIEW_CELL_MAX)}…` : json;
+        } else {
+          out[column] = String(value);
+        }
+      }
+      return out;
+    });
+
+    return {
+      database,
+      schema,
+      table,
+      columns,
+      rows,
+      limit: rowLimit,
+    };
+  });
+}
+
+export async function getDatabaseClusterStats(): Promise<DatabaseClusterStat[]> {
+  const databases = await listDatabases();
+  return mapWithConcurrency(databases, 4, async (db) => {
+    try {
+      return await withDatabaseClient(db.name, async (client) => {
+        const result = await client.query<{ table_count: string; approx_rows: string }>(
+          `select
+             count(*) filter (where c.relkind in ('r', 'p'))::text as table_count,
+             coalesce(sum(coalesce(s.n_live_tup, 0)), 0)::text as approx_rows
+           from pg_class c
+           join pg_namespace n on n.oid = c.relnamespace
+           left join pg_stat_user_tables s on s.relid = c.oid
+           where c.relkind in ('r', 'p', 'v', 'm')
+             and n.nspname not in ('pg_catalog', 'information_schema', 'pg_toast')
+             and n.nspname not like 'pg_temp%'
+             and n.nspname not like 'pg_toast_temp%'`,
+        );
+        const row = result.rows[0];
+        return {
+          name: db.name,
+          sizeBytes: db.sizeBytes,
+          owner: db.owner,
+          tableCount: Number(row?.table_count) || 0,
+          approxRows: Number(row?.approx_rows) || 0,
+        };
+      });
+    } catch {
+      return {
+        name: db.name,
+        sizeBytes: db.sizeBytes,
+        owner: db.owner,
+        tableCount: 0,
+        approxRows: 0,
+      };
+    }
+  });
 }
 
 export async function getSiteById(id: number) {
@@ -1222,36 +1502,50 @@ export async function getBackupStatus(): Promise<BackupStatus> {
 
 export async function getSiteRuntimeStats(): Promise<SiteRuntimeStat[]> {
   const sites = await pool.query<SiteRow>("select slug from sites order by slug");
-  const stats: SiteRuntimeStat[] = [];
 
-  for (const site of sites.rows) {
-    const inspect = await runCommand("docker", ["inspect", "-f", "{{.State.Running}}", `site-${site.slug}`], 15_000);
-    const running = inspect.output.trim() === "true";
-    if (!running) {
-      stats.push({ slug: site.slug, running: false, cpuPercent: null, memoryUsage: null, memoryPercent: null });
-      continue;
+  // One docker call for every running container instead of two per site, so
+  // the observability page does not stall when there are many sites.
+  const dockerStats = await runCommand(
+    "docker",
+    ["stats", "--no-stream", "--format", "{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}|{{.MemPerc}}"],
+    25_000,
+  );
+
+  const byName = new Map<string, { cpuPercent: string; memoryUsage: string; memoryPercent: string }>();
+  if (dockerStats.code === 0) {
+    for (const line of dockerStats.output.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) {
+        continue;
+      }
+      const [name, cpuPercent, memoryUsage, memoryPercent] = trimmed.split("|");
+      if (name) {
+        byName.set(name, {
+          cpuPercent: cpuPercent ?? "",
+          memoryUsage: memoryUsage ?? "",
+          memoryPercent: memoryPercent ?? "",
+        });
+      }
     }
-
-    const dockerStats = await runCommand(
-      "docker",
-      ["stats", "--no-stream", "--format", "{{.CPUPerc}}|{{.MemUsage}}|{{.MemPerc}}", `site-${site.slug}`],
-      20_000,
-    );
-    const [cpuPercent, memoryUsage, memoryPercent] = dockerStats.output.trim().split("|");
-    stats.push({
-      slug: site.slug,
-      running: true,
-      cpuPercent: cpuPercent || null,
-      memoryUsage: memoryUsage || null,
-      memoryPercent: memoryPercent || null,
-    });
   }
 
-  return stats;
+  return sites.rows.map((site) => {
+    const entry = byName.get(`site-${site.slug}`);
+    if (!entry) {
+      return { slug: site.slug, running: false, cpuPercent: null, memoryUsage: null, memoryPercent: null };
+    }
+    return {
+      slug: site.slug,
+      running: true,
+      cpuPercent: entry.cpuPercent || null,
+      memoryUsage: entry.memoryUsage || null,
+      memoryPercent: entry.memoryPercent || null,
+    };
+  });
 }
 
 export async function getObservabilitySummary(): Promise<ObservabilitySummary> {
-  const [sitesResult, failedDeployments, recentErrors, backup, runtimeStats] = await Promise.all([
+  const [sitesResult, failedDeployments, recentErrors, backup, runtimeStats, databaseStats] = await Promise.all([
     pool.query<SiteRow>("select * from sites order by slug"),
     pool.query<{
       id: string;
@@ -1270,6 +1564,7 @@ export async function getObservabilitySummary(): Promise<ObservabilitySummary> {
     listActivity({ limit: 20 }),
     getBackupStatus(),
     getSiteRuntimeStats(),
+    getDatabaseClusterStats(),
   ]);
 
   const sites = sitesResult.rows;
@@ -1304,6 +1599,7 @@ export async function getObservabilitySummary(): Promise<ObservabilitySummary> {
     backup,
     runtimeStats,
     visitTotals,
+    databaseStats,
   };
 }
 

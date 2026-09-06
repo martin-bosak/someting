@@ -44,6 +44,7 @@ try {
     --exclude="./.git" `
     --exclude="./.env" `
     --exclude="./.cursor" `
+    --exclude="./_BACKUP" `
     .
 }
 finally {

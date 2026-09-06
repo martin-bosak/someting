@@ -13,6 +13,7 @@ There are two supported transports:
 - `create_site`: provision a site folder from a runtime template and register it.
 - `add_domain`: attach a hostname to a site.
 - `deploy_site`: pull, build, and restart a site.
+- `apply_dns`: create the public A record for a hostname (or every domain of a site) at its registrar.
 - `apply_route`: generate the Caddy route and reload Caddy.
 - `get_site_logs`: read recent Docker logs for a hosted site.
 - `read_site_env`: read a site's runtime `.env` file.
@@ -22,9 +23,11 @@ There are two supported transports:
 - `rollback_site`: repoint a site to a previous release and recreate its container.
 - `check_site_health`: probe a site over its configured healthcheck path.
 - `get_backup_status`: list on-server backup files and backup log tail.
-- `get_observability_summary`: aggregate health, deploy failures, runtime stats, and traffic.
+- `get_observability_summary`: aggregate health, deploy failures, runtime stats, traffic, and database size/table/row rankings.
+- `list_databases` / `get_database_overview` / `preview_table`: read-only inspection of non-system Postgres databases.
+- `provision_database`: create a site database + owning role (returns credentials once).
 
-Many additional tools also exist for storage, deploy auth, database provisioning, site deletion, and metadata updates. Run `platform_status` or inspect `src/mcpServer.ts` for the full surface.
+Many additional tools also exist for storage, deploy auth, site deletion, and metadata updates. Run `platform_status` or inspect `src/mcpServer.ts` for the full surface.
 
 ## External HTTP MCP
 
