@@ -17,6 +17,61 @@ This platform targets a 2 vCPU / 4 GB RAM VPS. Keep the base stack small:
 
 Avoid running heavy log stacks, CI runners, Kubernetes, or full mail filtering on the same VPS. For larger Node/Python apps, prefer building artifacts in GitHub Actions and keeping the VPS deploy step short.
 
+## Storage and Disk
+
+The root disk on a small VPS fills up faster than expected because Docker stores
+everything under `/var/lib`:
+
+- `/var/lib/docker` — container metadata and (older setups) image layers.
+- `/var/lib/containerd` — on Docker's containerd image store (Docker 25+, the
+  default on recent installs) this holds the actual image/layer data and is by
+  far the largest consumer. There is **no** `overlay2` directory in that case.
+
+Container logs are capped by `bootstrap-vps.sh`, which writes
+`/etc/docker/daemon.json` with `log-driver: json-file` and
+`log-opts: { max-size: 10m, max-file: 3 }`. If you provisioned before this was
+added, create that file and `systemctl restart docker` (bounces containers).
+
+**On a small root disk (for example a 38 GB Hetzner root), move Docker storage to
+an attached volume.** Do not just set `data-root` — that misses the containerd
+data. Bind-mount both directories so no daemon config depends on the path:
+
+```bash
+# Volume already formatted + mounted by the provider at /mnt/<VOL> (do NOT run
+# their mkfs step — it wipes an already-formatted volume).
+systemctl stop docker docker.socket containerd
+rsync -aHAX --numeric-ids /var/lib/containerd/ /mnt/<VOL>/containerd/
+rsync -aHAX --numeric-ids /var/lib/docker/     /mnt/<VOL>/docker/
+mv /var/lib/containerd /var/lib/containerd.old && mkdir /var/lib/containerd
+mv /var/lib/docker     /var/lib/docker.old     && mkdir /var/lib/docker
+cat >>/etc/fstab <<'EOF'
+/mnt/<VOL>/containerd /var/lib/containerd none bind,nofail 0 0
+/mnt/<VOL>/docker     /var/lib/docker     none bind,nofail 0 0
+EOF
+mount /var/lib/containerd && mount /var/lib/docker
+systemctl start containerd && systemctl start docker
+# Verify all containers are Up, then: rm -rf /var/lib/*.old
+```
+
+### Disk full runbook
+
+Symptoms: PostgreSQL crash-loops with `could not write ... No space left on
+device`, dependent containers (control-plane, sites) restart in a loop.
+
+```bash
+df -h /                       # confirm root is full
+docker system df              # images / build cache / reclaimable
+journalctl --disk-usage
+# Reclaim (safe; does not touch running containers or bind-mounted data):
+journalctl --vacuum-size=200M
+docker builder prune -f
+docker image prune -a -f      # removes only images no container references
+# Clear restart back-off once space is free:
+docker restart someting-postgres-1 someting-control-plane-1
+```
+
+If reclaiming is not enough, add or migrate to a volume as above.
+
 ## Backups
 
 `backup-postgres.sh` creates compressed PostgreSQL dumps in `/srv/hosting/backups`. Copy that directory off-server with Hetzner Storage Box, S3-compatible storage, restic, rclone, or another backup tool.
@@ -47,7 +102,7 @@ Add Loki or another log stack only after disk and memory usage are well understo
 - Failed health checks after deploy attempt to restore the previous release automatically.
 - Retained releases can also be rolled back manually from the site detail page.
 - Optional `ALERT_WEBHOOK_URL` sends best-effort JSON alerts for deploy failures, unhealthy rollbacks, and stale backups.
-- `/admin/backups` and `/admin/observability` surface backup freshness and runtime health without destructive restore buttons.
+- `/admin/backups`, `/admin/observability`, and `/admin/monitoring` surface backup freshness, runtime health, and live host/traffic metrics without destructive restore buttons.
 - `/admin/databases` is a read-only browser for non-system Postgres databases (schemas, tables, row previews). Approximate row counts come from `pg_stat_user_tables` and may lag until `ANALYZE`. Observability includes size / table / row ranking charts for those databases.
 
 ## Database Isolation
