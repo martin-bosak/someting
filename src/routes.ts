@@ -18,14 +18,20 @@ import {
   deploySiteBySlug,
   execInSiteBySlug,
   getBackupStatus,
+  getDatabaseOverview,
   getDeploymentLogById,
   getObservabilitySummary,
   getSiteById,
   getSiteLogsBySlug,
   getWeeklyVisits,
+  listDatabases,
   listDeploymentLogsForSite,
   listSiteReleases,
+  previewTable,
   rollbackSiteBySlug,
+  type DatabaseClusterStat,
+  type DatabaseOverview,
+  type TablePreview,
   type WeeklyVisits,
   listPlatformState,
   listSiteStorage,
@@ -41,9 +47,8 @@ import {
   writeSiteStorageFile,
 } from "./platform.js";
 import { FAVICON_SVG, renderFaviconTags } from "./favicon.js";
-import { createWedosARecord } from "./wapi.js";
-import { createActive24ARecord } from "./active24.js";
-import { listDnsAttempts, recordDnsAttempt, type DnsAttempt } from "./dnsLog.js";
+import { applyDnsForHostname, applyDnsForSiteSlug, applyDnsRecord } from "./dnsApply.js";
+import { listDnsAttempts, type DnsAttempt } from "./dnsLog.js";
 import { listActivity, listActivityForSite, recordActivity, type ActivityRow } from "./activityLog.js";
 import {
   addDnsDomain,
@@ -281,116 +286,40 @@ export async function registerRoutes(app: FastifyInstance) {
     return reply.redirect("/admin/config");
   });
 
-  app.post("/admin/dns/wedos/a-record", async (request, reply) => {
-    const body = request.body as { domain?: string; subdomain?: string; ip?: string; ttl?: string };
-    const started = Date.now();
-    const domain = (body.domain ?? "").toLowerCase();
-    const subdomain = (body.subdomain ?? "").toLowerCase();
-    try {
-      const result = await createWedosARecord({
-        domain,
-        subdomain,
-        ip: body.ip,
-        ttl: body.ttl ? Number(body.ttl) : undefined,
-      });
-      recordDnsAttempt({
-        at: new Date().toISOString(),
-        provider: "wedos",
-        domain: result.domain,
-        subdomain: result.subdomain,
-        hostname: result.hostname,
-        ip: result.ip,
-        ttl: result.ttl,
-        ok: true,
-        durationMs: Date.now() - started,
-      });
-      await recordActivity({
-        category: "dns",
-        action: "Create A record (Wedos)",
-        target: result.hostname,
-        status: "ok",
-        detail: `${result.hostname} → ${result.ip} (TTL ${result.ttl})`,
-        durationMs: Date.now() - started,
-      });
-      return reply.type("application/json").send({ ok: true, ...result });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      recordDnsAttempt({
-        at: new Date().toISOString(),
-        provider: "wedos",
-        domain,
-        subdomain,
-        hostname: subdomain && domain ? `${subdomain}.${domain}` : domain || subdomain,
-        ip: body.ip,
-        ok: false,
-        error: message,
-        durationMs: Date.now() - started,
-      });
-      await recordActivity({
-        category: "dns",
-        action: "Create A record (Wedos)",
-        target: subdomain && domain ? `${subdomain}.${domain}` : domain || subdomain,
-        status: "error",
-        detail: message,
-        durationMs: Date.now() - started,
-      });
-      return reply.code(400).type("application/json").send({ ok: false, error: message });
-    }
-  });
+  // Per-provider endpoints: the Domains page cards pin the registrar, so the
+  // provider comes from the URL rather than from the zone assignment.
+  for (const provider of DNS_PROVIDERS) {
+    app.post(provider.endpoint, async (request, reply) => {
+      const body = request.body as { domain?: string; subdomain?: string; ip?: string; ttl?: string };
+      try {
+        const result = await applyDnsRecord({
+          provider: provider.id,
+          domain: body.domain ?? "",
+          subdomain: body.subdomain ?? "",
+          ip: body.ip,
+          ttl: body.ttl ? Number(body.ttl) : undefined,
+        });
+        return reply.type("application/json").send({ ok: true, ...result });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return reply.code(400).type("application/json").send({ ok: false, error: message });
+      }
+    });
+  }
 
-  app.post("/admin/dns/active24/a-record", async (request, reply) => {
-    const body = request.body as { domain?: string; subdomain?: string; ip?: string; ttl?: string };
-    const started = Date.now();
-    const domain = (body.domain ?? "").toLowerCase();
-    const subdomain = (body.subdomain ?? "").toLowerCase();
+  // Hostname-level apply: works out the zone and its registrar itself, so the
+  // "Apply DNS" buttons next to a configured domain need no provider input.
+  app.post("/admin/dns/apply", async (request, reply) => {
+    const body = request.body as { hostname?: string; ip?: string; ttl?: string; slug?: string };
     try {
-      const result = await createActive24ARecord({
-        domain,
-        subdomain,
+      const result = await applyDnsForHostname(body.hostname ?? "", {
         ip: body.ip,
         ttl: body.ttl ? Number(body.ttl) : undefined,
-      });
-      recordDnsAttempt({
-        at: new Date().toISOString(),
-        provider: "active24",
-        domain: result.domain,
-        subdomain: result.subdomain,
-        hostname: result.hostname,
-        ip: result.ip,
-        ttl: result.ttl,
-        ok: true,
-        durationMs: Date.now() - started,
-      });
-      await recordActivity({
-        category: "dns",
-        action: "Create A record (Active24)",
-        target: result.hostname,
-        status: "ok",
-        detail: `${result.hostname} → ${result.ip} (TTL ${result.ttl})`,
-        durationMs: Date.now() - started,
+        siteSlug: body.slug,
       });
       return reply.type("application/json").send({ ok: true, ...result });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      recordDnsAttempt({
-        at: new Date().toISOString(),
-        provider: "active24",
-        domain,
-        subdomain,
-        hostname: subdomain && domain ? `${subdomain}.${domain}` : domain || subdomain,
-        ip: body.ip,
-        ok: false,
-        error: message,
-        durationMs: Date.now() - started,
-      });
-      await recordActivity({
-        category: "dns",
-        action: "Create A record (Active24)",
-        target: subdomain && domain ? `${subdomain}.${domain}` : domain || subdomain,
-        status: "error",
-        detail: message,
-        durationMs: Date.now() - started,
-      });
       return reply.code(400).type("application/json").send({ ok: false, error: message });
     }
   });
@@ -402,6 +331,23 @@ export async function registerRoutes(app: FastifyInstance) {
   app.post("/admin/databases", async (request, reply) => {
     const result = await provisionDatabase(request.body);
     return reply.type("application/json").send(result);
+  });
+
+  app.get("/admin/databases", async (_request, reply) => {
+    const databases = await listDatabases();
+    return reply.type("text/html").send(renderDatabasesPage(databases));
+  });
+
+  app.get("/admin/databases/:name", async (request, reply) => {
+    const name = String((request.params as { name?: string }).name ?? "");
+    const overview = await getDatabaseOverview(name);
+    return reply.type("text/html").send(renderDatabaseDetailPage(overview));
+  });
+
+  app.get("/admin/databases/:name/tables/:schema/:table", async (request, reply) => {
+    const params = request.params as { name?: string; schema?: string; table?: string };
+    const preview = await previewTable(String(params.name ?? ""), String(params.schema ?? ""), String(params.table ?? ""));
+    return reply.type("text/html").send(renderTablePreviewPage(preview));
   });
 
   app.post("/admin/sites/:id/rollback", async (request, reply) => {
@@ -435,6 +381,19 @@ export async function registerRoutes(app: FastifyInstance) {
     const site = await getSite(request.params);
     await applyRouteBySlug(site.slug);
     return reply.redirect("/admin/websites");
+  });
+
+  // Applies DNS for every hostname attached to the site (same scope as
+  // apply-route). JSON, so the detail page can report per-hostname outcomes.
+  app.post("/admin/sites/:id/apply-dns", async (request, reply) => {
+    const site = await getSite(request.params);
+    try {
+      const result = await applyDnsForSiteSlug(site.slug);
+      return reply.type("application/json").send({ ok: true, ...result });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return reply.code(400).type("application/json").send({ ok: false, error: message });
+    }
   });
 
   app.post("/admin/sites/:id/apply-path-route", async (request, reply) => {
@@ -611,6 +570,7 @@ ${renderFaviconTags()}
         <a href="/admin/websites" class="${websitesNavActive(currentPath) ? "active" : ""}">Websites</a>
         <a href="/admin/domains" class="${currentPath.startsWith("/admin/domains") ? "active" : ""}">Domains</a>
         <a href="/admin/deployments" class="${currentPath.startsWith("/admin/deployments") ? "active" : ""}">Deployments</a>
+        <a href="/admin/databases" class="${currentPath.startsWith("/admin/databases") ? "active" : ""}">Databases</a>
         <a href="/admin/observability" class="${currentPath.startsWith("/admin/observability") ? "active" : ""}">Observability</a>
         <a href="/admin/backups" class="${currentPath.startsWith("/admin/backups") ? "active" : ""}">Backups</a>
         <a href="/admin/logs" class="${currentPath.startsWith("/admin/logs") ? "active" : ""}">Logs</a>
@@ -745,12 +705,14 @@ function renderDomainsPage(
           <button class="button">Add domain</button>
         </form>
         <h3>Configured Domains</h3>
+        <p class="dns-record-hint">"Apply DNS" creates the A record for a hostname that is already attached to a site — the zone's registrar is picked automatically.</p>
         ${renderDomainList(domains)}
       </section>
 
       ${dnsCards}
 
       ${renderDnsAutomationScript()}
+      ${renderDnsApplyScript()}
     </section>
 
     ${renderDnsLogPanel()}`;
@@ -1146,6 +1108,7 @@ function renderSiteDetailPage(
         .map(
           (d) => `<li>
             <span><a href="https://${escapeHtml(d.hostname)}" target="_blank">${escapeHtml(d.hostname)}</a>${d.is_primary ? ` <span class="status-pill good">primary</span>` : ""}</span>
+            ${renderDnsApplyForm({ hostname: d.hostname, slug: site.slug })}
           </li>`,
         )
         .join("")}</ul>`
@@ -1224,6 +1187,7 @@ function renderSiteDetailPage(
           <div class="action-group-buttons">
             <form method="post" action="/admin/sites/${site.id}/apply-route"><button class="button button-soft">Apply route</button></form>
             <form method="post" action="/admin/sites/${site.id}/apply-path-route"><button class="button button-soft">Path route</button></form>
+            ${renderDnsApplyForm({ endpoint: `/admin/sites/${site.id}/apply-dns`, label: "Apply DNS" })}
             <a class="button button-soft" href="/sites/${site.slug}/">Open path</a>
           </div>
         </div>
@@ -1253,6 +1217,7 @@ function renderSiteDetailPage(
         </div>
         <h3>Domains</h3>
         ${domainsHtml}
+        ${renderDnsApplyScript()}
         <details class="site-domain-add">
           <summary>+ Add domain</summary>
           <form method="post" action="/admin/domains" class="inline-domain-form">
@@ -1420,9 +1385,118 @@ function renderDomainList(domains: any[]) {
       (domain) => `<li>
         <span>${escapeHtml(domain.hostname)}</span>
         <small>${escapeHtml(domain.slug)}${domain.is_primary ? " - primary" : ""}</small>
+        ${renderDnsApplyForm({ hostname: domain.hostname, slug: domain.slug })}
       </li>`,
     )
     .join("")}</ul>`;
+}
+
+// "Apply DNS" for one already-configured hostname: the zone and its registrar
+// are resolved server-side, so the button needs nothing but the hostname.
+function renderDnsApplyForm(opts: { hostname?: string; slug?: string; endpoint?: string; label?: string }) {
+  const attrs = [
+    opts.hostname ? `data-hostname="${escapeHtml(opts.hostname)}"` : "",
+    opts.slug ? `data-slug="${escapeHtml(opts.slug)}"` : "",
+    opts.endpoint ? `data-endpoint="${escapeHtml(opts.endpoint)}"` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  return `<form class="dns-apply-form" ${attrs}>
+    <button class="button button-soft" type="submit">${escapeHtml(opts.label ?? "Apply DNS")}</button>
+    <span class="dns-record-status" aria-live="polite"></span>
+    <details class="dns-record-detail" hidden><summary>Error detail</summary><pre></pre></details>
+  </form>`;
+}
+
+function renderDnsApplyScript() {
+  return `<script>
+  (function () {
+    if (window.__dnsApplyFormsBound) return;
+    window.__dnsApplyFormsBound = true;
+
+    function setDetail(form, message) {
+      var detail = form.querySelector(".dns-record-detail");
+      if (!detail) return;
+      var pre = detail.querySelector("pre");
+      if (message) {
+        pre.textContent = message;
+        detail.hidden = false;
+      } else {
+        pre.textContent = "";
+        detail.hidden = true;
+        detail.open = false;
+      }
+    }
+
+    function summarize(data) {
+      // Single-hostname reply, or the per-site reply with applied/failed lists.
+      if (data.hostname) {
+        var verb = data.action === "unchanged" ? "Already set: " : data.action === "updated" ? "Updated " : "Created ";
+        return { ok: true, text: verb + data.hostname + " → " + data.ip + " (TTL " + data.ttl + ")" };
+      }
+      var applied = data.applied || [];
+      var failed = data.failed || [];
+      var text = applied.map(function (r) { return r.hostname + " → " + r.ip + " (" + (r.action || "ok") + ")"; }).join(", ");
+      if (failed.length) {
+        return {
+          ok: false,
+          text: (applied.length ? text + " · " : "") + failed.length + " failed",
+          detail: failed.map(function (f) { return f.hostname + ": " + f.error; }).join("\\n\\n"),
+        };
+      }
+      return { ok: true, text: "Applied " + (applied.length || 0) + " record(s): " + text };
+    }
+
+    document.querySelectorAll(".dns-apply-form").forEach(function (form) {
+      form.addEventListener("submit", async function (event) {
+        event.preventDefault();
+        var hostname = form.dataset.hostname;
+        var endpoint = form.dataset.endpoint || "/admin/dns/apply";
+        var status = form.querySelector(".dns-record-status");
+        var button = form.querySelector("button");
+        status.className = "dns-record-status pending";
+        status.textContent = hostname ? "Applying " + hostname + "…" : "Applying DNS…";
+        setDetail(form, "");
+        button.disabled = true;
+        try {
+          // Always send at least one field so the urlencoded body is non-empty.
+          var payload = { source: "admin-ui" };
+          if (hostname) payload.hostname = hostname;
+          if (form.dataset.slug) payload.slug = form.dataset.slug;
+          var res = await fetch(endpoint, {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams(payload),
+          });
+          var raw = await res.text();
+          var data;
+          try { data = JSON.parse(raw); } catch (e) { data = { ok: false, error: raw }; }
+          if (res.ok && data && data.ok) {
+            var summary = summarize(data);
+            status.className = "dns-record-status " + (summary.ok ? "ok" : "err");
+            status.textContent = summary.text;
+            setDetail(form, summary.detail || "");
+          } else {
+            var message = (data && data.error) || ("HTTP " + res.status + " " + raw);
+            status.className = "dns-record-status err";
+            var firstLine = String(message).split("\\n")[0];
+            status.textContent = firstLine.length > 200 ? firstLine.slice(0, 200) + "…" : firstLine;
+            setDetail(form, message);
+          }
+        } catch (err) {
+          status.className = "dns-record-status err";
+          status.textContent = (err && err.message) || String(err);
+          setDetail(form, (err && (err.stack || err.message)) || String(err));
+        } finally {
+          button.disabled = false;
+          var refresh = document.getElementById("dns-log-refresh");
+          if (refresh) refresh.click();
+        }
+      });
+    });
+  })();
+  </script>`;
 }
 
 function renderDnsLogPanel() {
@@ -1660,6 +1734,178 @@ function renderDeployments(deployments: any[]) {
     .join("")}</div>`;
 }
 
+function renderDatabasesPage(databases: Awaited<ReturnType<typeof listDatabases>>) {
+  const totalSize = databases.reduce((sum, db) => sum + db.sizeBytes, 0);
+  const listHtml = databases.length
+    ? `<ul class="stack-list">${databases
+        .map(
+          (db) => `<li>
+            <span><strong><a href="/admin/databases/${encodeURIComponent(db.name)}">${escapeHtml(db.name)}</a></strong>
+              <small class="muted">owner ${escapeHtml(db.owner)}</small></span>
+            <small>${escapeHtml(formatBytes(db.sizeBytes))}</small>
+          </li>`,
+        )
+        .join("")}</ul>`
+    : `<div class="mini-empty">No non-system databases found.</div>`;
+
+  const content = `
+    <section class="stats-grid" aria-label="Database summary">
+      ${renderStatCard("Databases", databases.length, "Non-system Postgres databases", "sky")}
+      ${renderStatCard("Total size", formatBytes(totalSize), "Sum of pg_database_size", "mint")}
+      ${renderStatCard("Mode", "Read-only", "Browse schemas, tables, and rows", "lavender")}
+      ${renderStatCard("Provision", "API / MCP", "POST /admin/databases or provision_database", "peach")}
+    </section>
+
+    <section class="panel paper paper-sky">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">Shared cluster</p>
+          <h2>Databases</h2>
+        </div>
+      </div>
+      <p class="lede">Read-only view of every non-system database on the platform Postgres instance, including the control-plane <code>someting</code> database and site-provisioned DBs. Row counts on detail pages come from <code>pg_stat_user_tables</code> and may lag until <code>ANALYZE</code>.</p>
+      ${listHtml}
+    </section>`;
+
+  return renderAdminLayout("Databases", "/admin/databases", content);
+}
+
+function renderDatabaseDetailPage(overview: DatabaseOverview) {
+  const schemasHtml = overview.schemas.length
+    ? `<ul class="stack-list">${overview.schemas
+        .map((schema) => `<li><span><code>${escapeHtml(schema)}</code></span><small>schema</small></li>`)
+        .join("")}</ul>`
+    : `<div class="mini-empty">No user schemas.</div>`;
+
+  const tablesHtml = overview.tables.length
+    ? `<div class="table-scroll"><table class="data-table">
+        <thead><tr><th>Schema</th><th>Name</th><th>Kind</th><th>Size</th><th>Approx rows</th></tr></thead>
+        <tbody>${overview.tables
+          .map(
+            (table) => `<tr>
+              <td><code>${escapeHtml(table.schema)}</code></td>
+              <td><a href="/admin/databases/${encodeURIComponent(overview.name)}/tables/${encodeURIComponent(table.schema)}/${encodeURIComponent(table.name)}"><code>${escapeHtml(table.name)}</code></a></td>
+              <td>${escapeHtml(table.kind)}</td>
+              <td>${escapeHtml(formatBytes(table.sizeBytes))}</td>
+              <td>${escapeHtml(formatCount(table.approxRows))}</td>
+            </tr>`,
+          )
+          .join("")}</tbody>
+      </table></div>`
+    : `<div class="mini-empty">No user tables or views in this database.</div>`;
+
+  const content = `
+    <p class="crumb"><a href="/admin/databases">Databases</a> / <strong>${escapeHtml(overview.name)}</strong></p>
+    <section class="stats-grid" aria-label="Database detail">
+      ${renderStatCard("Size", formatBytes(overview.sizeBytes), `Owner ${overview.owner}`, "sky")}
+      ${renderStatCard("Tables", overview.tableCount, "Base tables (excl. views)", "mint")}
+      ${renderStatCard("Approx rows", formatCount(overview.approxRows), "From pg_stat_user_tables", "lavender")}
+      ${renderStatCard("Schemas", overview.schemas.length, "User schemas", "peach")}
+    </section>
+
+    <section class="detail-columns">
+      <section class="panel paper">
+        <div class="section-heading"><div><p class="eyebrow">Catalog</p><h2>Schemas</h2></div></div>
+        ${schemasHtml}
+      </section>
+      <section class="panel paper paper-mint">
+        <div class="section-heading"><div><p class="eyebrow">Relations</p><h2>Tables &amp; Views</h2></div></div>
+        ${tablesHtml}
+      </section>
+    </section>`;
+
+  return renderAdminLayout(overview.name, `/admin/databases/${overview.name}`, content);
+}
+
+function renderTablePreviewPage(preview: TablePreview) {
+  const header = preview.columns.map((column) => `<th>${escapeHtml(column)}</th>`).join("");
+  const body = preview.rows.length
+    ? preview.rows
+        .map(
+          (row) =>
+            `<tr>${preview.columns
+              .map((column) => {
+                const value = row[column];
+                return `<td>${value === null ? `<span class="muted">null</span>` : escapeHtml(value)}</td>`;
+              })
+              .join("")}</tr>`,
+        )
+        .join("")
+    : `<tr><td colspan="${Math.max(preview.columns.length, 1)}" class="muted">No rows.</td></tr>`;
+
+  const content = `
+    <p class="crumb">
+      <a href="/admin/databases">Databases</a> /
+      <a href="/admin/databases/${encodeURIComponent(preview.database)}">${escapeHtml(preview.database)}</a> /
+      <strong>${escapeHtml(preview.schema)}.${escapeHtml(preview.table)}</strong>
+    </p>
+    <section class="panel paper paper-sky">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">Read-only preview</p>
+          <h2><code>${escapeHtml(preview.schema)}.${escapeHtml(preview.table)}</code></h2>
+        </div>
+      </div>
+      <p class="lede">Showing up to ${preview.limit} rows. Long cell values are truncated. This page never runs writes.</p>
+      <div class="table-scroll">
+        <table class="data-table">
+          <thead><tr>${header || "<th>—</th>"}</tr></thead>
+          <tbody>${body}</tbody>
+        </table>
+      </div>
+    </section>`;
+
+  return renderAdminLayout(
+    `${preview.schema}.${preview.table}`,
+    `/admin/databases/${preview.database}/tables/${preview.schema}/${preview.table}`,
+    content,
+  );
+}
+
+function renderRankBarChart(items: Array<{ label: string; value: number; formatted: string }>, ariaLabel: string) {
+  if (items.length === 0) {
+    return `<div class="mini-empty">No data.</div>`;
+  }
+
+  const max = Math.max(1, ...items.map((item) => item.value));
+  const rowH = 28;
+  const labelW = 120;
+  const barMax = 220;
+  const valueW = 72;
+  const width = labelW + barMax + valueW + 24;
+  const height = items.length * rowH;
+
+  const rows = items
+    .map((item, index) => {
+      const y = index * rowH;
+      const barW = Math.max(item.value === 0 ? 2 : 4, Math.round((item.value / max) * barMax));
+      return `<g transform="translate(0 ${y})">
+        <text x="0" y="18" class="rank-label">${escapeHtml(item.label)}</text>
+        <rect x="${labelW}" y="6" width="${barW}" height="14" rx="3" class="rank-bar"><title>${escapeHtml(item.label)}: ${escapeHtml(item.formatted)}</title></rect>
+        <text x="${labelW + barMax + 8}" y="18" class="rank-value">${escapeHtml(item.formatted)}</text>
+      </g>`;
+    })
+    .join("");
+
+  return `<svg class="rank-chart" viewBox="0 0 ${width} ${height}" width="100%" height="${height}" role="img" aria-label="${escapeHtml(ariaLabel)}">${rows}</svg>`;
+}
+
+function topDatabaseChartItems(
+  stats: DatabaseClusterStat[],
+  metric: "sizeBytes" | "tableCount" | "approxRows",
+  limit = 8,
+): Array<{ label: string; value: number; formatted: string }> {
+  return [...stats]
+    .sort((a, b) => b[metric] - a[metric])
+    .slice(0, limit)
+    .map((stat) => ({
+      label: stat.name,
+      value: stat[metric],
+      formatted:
+        metric === "sizeBytes" ? formatBytes(stat.sizeBytes) : formatCount(stat[metric]),
+    }));
+}
+
 function renderBackupsPage(backup: Awaited<ReturnType<typeof getBackupStatus>>) {
   const filesHtml = backup.files.length
     ? `<ul class="stack-list">${backup.files
@@ -1754,12 +2000,17 @@ function renderObservabilityPage(summary: Awaited<ReturnType<typeof getObservabi
         .join("")}</ul>`
     : `<div class="mini-empty">No traffic data yet.</div>`;
 
+  const dbStats = summary.databaseStats ?? [];
+  const sizeChart = renderRankBarChart(topDatabaseChartItems(dbStats, "sizeBytes"), "Databases by size");
+  const tablesChart = renderRankBarChart(topDatabaseChartItems(dbStats, "tableCount"), "Databases by table count");
+  const rowsChart = renderRankBarChart(topDatabaseChartItems(dbStats, "approxRows"), "Databases by approximate rows");
+
   const content = `
     <section class="stats-grid" aria-label="Observability summary">
       ${renderStatCard("Unhealthy sites", summary.unhealthySites.length, "Failed latest health check", "rose")}
       ${renderStatCard("Failed deploys", summary.recentFailedDeployments.length, "Recent deploy/rollback issues", "peach")}
       ${renderStatCard("Backup freshness", summary.backup.stale ? "Stale" : "OK", summary.backup.latestPostgres?.name ?? "No dump found", "sky")}
-      ${renderStatCard("Alert webhook", config.ALERT_WEBHOOK_URL ? "Configured" : "Off", config.ALERT_WEBHOOK_URL ? "Outbound alerts enabled" : "Set ALERT_WEBHOOK_URL to enable", "lavender")}
+      ${renderStatCard("Databases", dbStats.length, "Non-system Postgres databases", "mint")}
     </section>
 
     <section class="detail-columns">
@@ -1782,6 +2033,31 @@ function renderObservabilityPage(summary: Awaited<ReturnType<typeof getObservabi
         <div class="section-heading"><div><p class="eyebrow">Traffic</p><h2>Recent Visits</h2></div></div>
         ${trafficHtml}
       </section>
+    </section>
+
+    <section class="panel paper paper-sky">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">Postgres</p>
+          <h2>Database Rankings</h2>
+        </div>
+        <a class="button button-link" href="/admin/databases">Open Databases</a>
+      </div>
+      <p class="lede">Top databases by on-disk size, table count, and approximate live rows (<code>pg_stat_user_tables</code>).</p>
+      <div class="db-rank-grid">
+        <div>
+          <h3 class="rank-heading">Largest</h3>
+          ${sizeChart}
+        </div>
+        <div>
+          <h3 class="rank-heading">Most tables</h3>
+          ${tablesChart}
+        </div>
+        <div>
+          <h3 class="rank-heading">Most rows</h3>
+          ${rowsChart}
+        </div>
+      </div>
     </section>`;
 
   return renderAdminLayout("Observability", "/admin/observability", content);
@@ -1942,6 +2218,19 @@ function renderAdminStyles() {
     .visits-chart rect { fill: var(--ink); }
     .site-visits-meta { color: var(--muted); font-size: .76rem; white-space: nowrap; }
     .site-visits-meta strong { color: var(--ink); }
+    .crumb { color: var(--muted); margin: 0 0 1rem; }
+    .crumb a { text-decoration: underline; text-decoration-color: rgba(38, 50, 56, .28); text-underline-offset: 2px; }
+    .table-scroll { overflow-x: auto; }
+    .data-table { border-collapse: collapse; font-size: .9rem; min-width: 100%; }
+    .data-table th, .data-table td { border-bottom: 1px solid rgba(38, 50, 56, .12); padding: .55rem .65rem; text-align: left; vertical-align: top; }
+    .data-table th { color: var(--muted); font-size: .72rem; letter-spacing: .08em; text-transform: uppercase; }
+    .data-table td code, .data-table td { max-width: 28rem; overflow-wrap: anywhere; }
+    .db-rank-grid { display: grid; gap: 1.25rem; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 1rem; }
+    .rank-heading { font-size: 1rem; letter-spacing: -.02em; margin: 0 0 .65rem; }
+    .rank-chart { display: block; max-width: 100%; }
+    .rank-chart .rank-label, .rank-chart .rank-value { fill: var(--ink); font: 12px/1 Inter, ui-sans-serif, system-ui, sans-serif; }
+    .rank-chart .rank-value { fill: var(--muted); }
+    .rank-chart .rank-bar { fill: var(--ink); fill-opacity: .78; }
     .site-meta-line { display: flex; flex-wrap: wrap; gap: .35rem 1.5rem; margin: .7rem 0 .15rem; font-size: .88rem; }
     .site-meta-item { overflow-wrap: anywhere; }
     .site-meta-item .detail-label { display: inline; margin-right: .3rem; }
@@ -2084,6 +2373,11 @@ function renderAdminStyles() {
     .dns-record-row input[name="subdomain"] { flex: 1 1 110px; min-height: 2.2rem; padding: .35rem .55rem; font-size: .85rem; }
     .dns-record-suffix { color: var(--muted); font-weight: 700; font-size: .85rem; }
     .dns-record-row .button { min-height: 2.2rem; padding: .35rem .7rem; font-size: .8rem; }
+    .dns-apply-form { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin: .35rem 0 0; }
+    .dns-apply-form .button { min-height: 2.2rem; padding: .35rem .7rem; font-size: .8rem; }
+    .dns-apply-form .dns-record-status { flex: 0 1 auto; min-width: 0; }
+    .dns-apply-form .dns-record-detail { flex: 1 1 100%; }
+    .action-group-buttons .dns-apply-form { margin: 0; }
     .dns-record-status { font-size: .8rem; min-height: 1em; overflow-wrap: anywhere; }
     .dns-record-status.pending { color: var(--muted); }
     .dns-record-status.ok { color: #1e7a3a; font-weight: 700; }
@@ -2121,6 +2415,7 @@ function renderAdminStyles() {
     .restore-steps { color: var(--muted); margin: 0; padding-left: 1.2rem; display: grid; gap: .45rem; }
     @media (max-width: 900px) {
       .hero, .form-grid, .stats-grid { grid-template-columns: 1fr 1fr; }
+      .db-rank-grid { grid-template-columns: 1fr; }
       .hero { align-items: stretch; }
     }
     @media (max-width: 640px) {
@@ -2280,6 +2575,10 @@ function formatBytes(bytes: number) {
     unit += 1;
   }
   return `${value.toFixed(1)} ${units[unit]}`;
+}
+
+function formatCount(value: number) {
+  return new Intl.NumberFormat("en-US").format(Math.max(0, Math.floor(value)));
 }
 
 function renderStoragePage(

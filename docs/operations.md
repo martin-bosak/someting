@@ -48,6 +48,7 @@ Add Loki or another log stack only after disk and memory usage are well understo
 - Retained releases can also be rolled back manually from the site detail page.
 - Optional `ALERT_WEBHOOK_URL` sends best-effort JSON alerts for deploy failures, unhealthy rollbacks, and stale backups.
 - `/admin/backups` and `/admin/observability` surface backup freshness and runtime health without destructive restore buttons.
+- `/admin/databases` is a read-only browser for non-system Postgres databases (schemas, tables, row previews). Approximate row counts come from `pg_stat_user_tables` and may lag until `ANALYZE`. Observability includes size / table / row ranking charts for those databases.
 
 ## Database Isolation
 
@@ -57,5 +58,7 @@ Use one PostgreSQL instance with separate database users and databases per site:
 create user my_site with password 'change-me';
 create database my_site owner my_site;
 ```
+
+Prefer `POST /admin/databases` or the MCP `provision_database` tool so the control plane creates the role + database and returns a connection string. Database Admin never shows passwords and does not allow writes.
 
 Add MariaDB/MySQL only for apps that cannot be moved to PostgreSQL.

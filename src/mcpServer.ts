@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { applyDnsForHostname, applyDnsForSiteSlug } from "./dnsApply.js";
 import {
   addDomain,
   addMailNote,
@@ -28,8 +29,11 @@ import {
   writeSiteEnvBySlug,
   writeSiteStorageFile,
   getBackupStatus,
+  getDatabaseOverview,
   getObservabilitySummary,
+  listDatabases,
   listSiteReleases,
+  previewTable,
   rollbackSiteBySlug,
   checkSiteHealth,
 } from "./platform.js";
@@ -97,6 +101,34 @@ export function createMcpServer() {
       },
     },
     async ({ slug }) => text(await deploySiteBySlug(slug)),
+  );
+
+  server.registerTool(
+    "apply_dns",
+    {
+      title: "Apply DNS",
+      description:
+        "Create or update the public A record for a hosted hostname at its registrar (WEDOS or Active24). The zone is matched against the domains assigned on the Config page and the registrar is picked from that assignment — the base domain must be assigned there first. Pass hostname for a single record, or slug to apply every domain attached to a site. IP defaults to the configured A-record target, TTL to 1800s. On Active24 the call reconciles with the existing zone and reports created/updated/unchanged, so re-applying is safe. This is DNS only: run apply_route as well so Caddy serves the hostname.",
+      inputSchema: {
+        hostname: z.string().min(1).toLowerCase().optional().describe("Full hostname, e.g. app.example.com."),
+        slug: z.string().min(1).optional().describe("Apply DNS for every domain attached to this site instead."),
+        ip: z.string().regex(/^(\d{1,3}\.){3}\d{1,3}$/).optional(),
+        ttl: z.number().int().min(300).optional(),
+      },
+      annotations: {
+        destructiveHint: true,
+        openWorldHint: true,
+      },
+    },
+    async ({ hostname, slug, ip, ttl }) => {
+      if (hostname) {
+        return text(await applyDnsForHostname(hostname, { ip, ttl, siteSlug: slug }));
+      }
+      if (slug) {
+        return text(await applyDnsForSiteSlug(slug, { ip, ttl }));
+      }
+      throw new Error("Provide either hostname or slug.");
+    },
   );
 
   server.registerTool(
@@ -431,6 +463,57 @@ export function createMcpServer() {
   );
 
   server.registerTool(
+    "list_databases",
+    {
+      title: "List databases",
+      description:
+        "List non-system Postgres databases on the shared cluster with size and owner. Read-only. Excludes postgres/template databases.",
+      annotations: {
+        readOnlyHint: true,
+      },
+    },
+    async () => text(await listDatabases()),
+  );
+
+  server.registerTool(
+    "get_database_overview",
+    {
+      title: "Get database overview",
+      description:
+        "Read-only overview of one database: schemas, tables/views with sizes, and approximate row counts from pg_stat_user_tables.",
+      inputSchema: {
+        name: z
+          .string()
+          .regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/)
+          .describe("Database name"),
+      },
+      annotations: {
+        readOnlyHint: true,
+      },
+    },
+    async ({ name }) => text(await getDatabaseOverview(name)),
+  );
+
+  server.registerTool(
+    "preview_table",
+    {
+      title: "Preview table",
+      description:
+        "Read-only preview of up to 100 rows from a table or view. Identifiers are validated; arbitrary SQL is not accepted.",
+      inputSchema: {
+        database: z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/),
+        schema: z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/).default("public"),
+        table: z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/),
+        limit: z.coerce.number().int().min(1).max(100).default(50),
+      },
+      annotations: {
+        readOnlyHint: true,
+      },
+    },
+    async ({ database, schema, table, limit }) => text(await previewTable(database, schema, table, limit)),
+  );
+
+  server.registerTool(
     "add_mail_note",
     {
       title: "Add mail note",
@@ -501,7 +584,8 @@ export function createMcpServer() {
     "get_observability_summary",
     {
       title: "Get observability summary",
-      description: "Aggregate unhealthy sites, failed deployments, runtime stats, backup freshness, and recent visit totals.",
+      description:
+        "Aggregate unhealthy sites, failed deployments, runtime stats, backup freshness, recent visit totals, and per-database size/table/row rankings.",
     },
     async () => text(await getObservabilitySummary()),
   );
