@@ -24,6 +24,7 @@ There are two supported transports:
 - `check_site_health`: probe a site over its configured healthcheck path.
 - `get_backup_status`: list on-server backup files and backup log tail.
 - `get_observability_summary`: aggregate health, deploy failures, runtime stats, traffic, and database size/table/row rankings.
+- `get_monitoring_snapshot`: host CPU/RAM/disk, per-site visitors, hits over time, and container stats.
 - `list_databases` / `get_database_overview` / `preview_table`: read-only inspection of non-system Postgres databases.
 - `provision_database`: create a site database + owning role (returns credentials once).
 

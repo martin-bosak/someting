@@ -52,6 +52,20 @@ ufw allow 80/tcp
 ufw allow 443/tcp
 ufw --force enable
 
+# Cap Docker container log growth so one chatty container cannot fill the disk.
+# Applies to every container, including the dynamically created site-* ones that
+# are not part of compose.yaml. Written before Docker's first start so it takes
+# effect immediately. See docs/operations.md (Storage and Disk).
+install -m 0755 -d /etc/docker
+if [[ ! -f /etc/docker/daemon.json ]]; then
+  cat >/etc/docker/daemon.json <<'EOF_DOCKER'
+{
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "10m", "max-file": "3" }
+}
+EOF_DOCKER
+fi
+
 systemctl enable --now docker
 systemctl enable --now fail2ban
 systemctl enable --now unattended-upgrades

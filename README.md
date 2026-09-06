@@ -149,6 +149,7 @@ See [docs/github-webhooks.md](docs/github-webhooks.md).
 - **Backups:** `/admin/backups` shows on-server Postgres dumps and backup log output (read-only).
 - **Databases:** `/admin/databases` browses non-system Postgres databases, schemas, tables, and row previews (read-only).
 - **Observability:** `/admin/observability` aggregates unhealthy sites, failed deploys, container usage, traffic, and database size/table/row charts.
+- **Monitoring:** `/admin/monitoring` is a live dashboard for host CPU/RAM/disk, unique visitors per site, and hits over time.
 - **Alerts:** set optional `ALERT_WEBHOOK_URL` to receive JSON notifications for deploy/health/backup issues.
 
 ## Private Repositories

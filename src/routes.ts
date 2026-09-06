@@ -46,6 +46,8 @@ import {
   writeSiteEnvBySlug,
   writeSiteStorageFile,
 } from "./platform.js";
+import { getMonitoringSnapshot } from "./monitoring.js";
+import { renderMonitoringPage } from "./monitoringPage.js";
 import { FAVICON_SVG, renderFaviconTags } from "./favicon.js";
 import { applyDnsForHostname, applyDnsForSiteSlug, applyDnsRecord } from "./dnsApply.js";
 import { listDnsAttempts, type DnsAttempt } from "./dnsLog.js";
@@ -371,6 +373,22 @@ export async function registerRoutes(app: FastifyInstance) {
     return reply.type("text/html").send(renderObservabilityPage(summary));
   });
 
+  app.get("/admin/monitoring", async (_request, reply) => {
+    const snapshot = await getMonitoringSnapshot();
+    const page = renderMonitoringPage(snapshot);
+    return reply.type("text/html").send(
+      renderAdminLayout(page.title, "/admin/monitoring", page.content, undefined, undefined, {
+        bodyClass: page.bodyClass,
+        extraHead: page.extraHead,
+        hideHero: page.hideHero,
+      }),
+    );
+  });
+
+  app.get("/admin/monitoring.json", async (_request, reply) => {
+    return getMonitoringSnapshot();
+  });
+
   app.post("/admin/sites/:id/deploy", async (request, reply) => {
     const site = await getSite(request.params);
     await deploySiteBySlug(site.slug);
@@ -541,7 +559,14 @@ function websitesNavActive(currentPath: string) {
   return currentPath === "/admin/websites" || currentPath.startsWith("/admin/sites");
 }
 
-function renderAdminLayout(title: string, currentPath: string, content: string, siteCount?: number, domainCount?: number) {
+function renderAdminLayout(
+  title: string,
+  currentPath: string,
+  content: string,
+  siteCount?: number,
+  domainCount?: number,
+  options: { bodyClass?: string; extraHead?: string; hideHero?: boolean } = {},
+) {
   const headerContent =
     siteCount !== undefined && domainCount !== undefined
       ? `<div class="hero-note">
@@ -552,6 +577,21 @@ function renderAdminLayout(title: string, currentPath: string, content: string, 
       </div>`
       : `<div class="hero-note"><form method="post" action="/logout"><button class="button button-link">Log out</button></form></div>`;
 
+  const hero = options.hideHero
+    ? ""
+    : `<section class="hero paper paper-peach">
+      <div>
+        <p class="eyebrow">VPS control room</p>
+        <h1>${escapeHtml(title)}</h1>
+        <p class="lede">Manage sites, domains, deploys, generated Caddy routes, logs, and mail decisions without losing the handmade feel.</p>
+      </div>
+      ${headerContent}
+    </section>`;
+
+  const logout = options.hideHero
+    ? `<div class="monitor-logout"><form method="post" action="/logout"><button class="button button-link">Log out</button></form></div>`
+    : "";
+
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -560,8 +600,9 @@ function renderAdminLayout(title: string, currentPath: string, content: string, 
 ${renderFaviconTags()}
   <title>${escapeHtml(title)} - Someting Admin</title>
   <style>${renderAdminStyles()}</style>
+  ${options.extraHead ?? ""}
 </head>
-<body>
+<body${options.bodyClass ? ` class="${escapeHtml(options.bodyClass)}"` : ""}>
   <nav class="top-menu">
     <div class="top-menu-inner">
       <a href="/admin" class="brand">Someting</a>
@@ -572,21 +613,16 @@ ${renderFaviconTags()}
         <a href="/admin/deployments" class="${currentPath.startsWith("/admin/deployments") ? "active" : ""}">Deployments</a>
         <a href="/admin/databases" class="${currentPath.startsWith("/admin/databases") ? "active" : ""}">Databases</a>
         <a href="/admin/observability" class="${currentPath.startsWith("/admin/observability") ? "active" : ""}">Observability</a>
+        <a href="/admin/monitoring" class="${currentPath.startsWith("/admin/monitoring") ? "active" : ""}">Monitoring</a>
         <a href="/admin/backups" class="${currentPath.startsWith("/admin/backups") ? "active" : ""}">Backups</a>
         <a href="/admin/logs" class="${currentPath.startsWith("/admin/logs") ? "active" : ""}">Logs</a>
         <a href="/admin/config" class="${currentPath.startsWith("/admin/config") ? "active" : ""}">Config</a>
       </div>
+      ${logout}
     </div>
   </nav>
   <main class="shell">
-    <section class="hero paper paper-peach">
-      <div>
-        <p class="eyebrow">VPS control room</p>
-        <h1>${escapeHtml(title)}</h1>
-        <p class="lede">Manage sites, domains, deploys, generated Caddy routes, logs, and mail decisions without losing the handmade feel.</p>
-      </div>
-      ${headerContent}
-    </section>
+    ${hero}
     ${content}
   </main>
 </body>
@@ -2117,8 +2153,11 @@ function renderAdminStyles() {
       margin: 0 auto;
       display: flex;
       align-items: center;
-      height: 60px;
-      gap: 2rem;
+      min-height: 60px;
+      height: auto;
+      flex-wrap: wrap;
+      gap: .35rem 2rem;
+      padding: .25rem 0;
     }
     .top-menu .brand {
       font-weight: 900;
@@ -2128,7 +2167,8 @@ function renderAdminStyles() {
     }
     .top-menu .menu-links {
       display: flex;
-      gap: 1.5rem;
+      flex-wrap: wrap;
+      gap: .35rem 1.5rem;
       height: 100%;
     }
     .top-menu .menu-links a {
