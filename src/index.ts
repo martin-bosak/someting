@@ -6,6 +6,7 @@ import { requireAdmin } from "./auth.js";
 import { config } from "./config.js";
 import { migrate, pool } from "./db.js";
 import { registerMcpHttpRoutes } from "./mcpHttp.js";
+import { startDbActivitySampler } from "./monitoring.js";
 import { registerRoutes } from "./routes.js";
 
 declare module "fastify" {
@@ -57,6 +58,7 @@ app.setErrorHandler((error, _request, reply) => {
 
 await migrate();
 await ensureConfiguredAdminUser();
+startDbActivitySampler();
 await registerMcpHttpRoutes(app);
 await registerRoutes(app);
 

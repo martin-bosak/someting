@@ -7,6 +7,15 @@ const blankToUndefined = (schema: z.ZodTypeAny) =>
 
 const optionalNonEmpty = (schema: z.ZodString) => blankToUndefined(schema.optional());
 
+const isTimeZone = (zone: string) => {
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: zone });
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(3000),
   DATABASE_URL: z.string().url(),
@@ -30,6 +39,10 @@ const envSchema = z.object({
   ALERT_WEBHOOK_URL: optionalNonEmpty(z.string().url()),
   BACKUP_DIR: z.string().min(1).default("/srv/hosting/backups"),
   MANAGEMENT_HOST: z.string().min(1).default("localhost"),
+  // IANA zone the Monitoring page uses to cut database activity into calendar days.
+  MONITORING_TIMEZONE: blankToUndefined(
+    z.string().refine(isTimeZone, "must be an IANA time zone, e.g. Europe/Prague").default("Europe/Prague"),
+  ),
 });
 
 export const config = envSchema.parse(process.env);

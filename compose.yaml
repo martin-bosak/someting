@@ -68,6 +68,7 @@ services:
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
       BACKUP_DIR: ${BACKUP_DIR:-/srv/hosting/backups}
       MANAGEMENT_HOST: ${MANAGEMENT_HOST:-localhost}
+      MONITORING_TIMEZONE: ${MONITORING_TIMEZONE:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${HOSTING_ROOT_HOST:-./runtime}:${HOSTING_ROOT:-/srv/hosting}
