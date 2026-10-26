@@ -129,7 +129,7 @@ export type ObservabilitySummary = {
 };
 
 const PG_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
-const SYSTEM_DATABASES = new Set(["postgres", "template0", "template1"]);
+export const SYSTEM_DATABASES = new Set(["postgres", "template0", "template1"]);
 const PREVIEW_CELL_MAX = 200;
 
 export async function listPlatformState() {

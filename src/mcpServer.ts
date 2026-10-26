@@ -596,7 +596,7 @@ export function createMcpServer() {
     {
       title: "Get monitoring snapshot",
       description:
-        "Host CPU, RAM, disk, load, swap; per-site unique visitors and hits over time; container stats; Postgres size; backup freshness.",
+        "Host CPU, RAM, disk, load, swap; per-site unique visitors and hits over time; per-database queries and row reads/writes per hour and day; container stats; Postgres size; backup freshness.",
     },
     async () => text(await getMonitoringSnapshot()),
   );
