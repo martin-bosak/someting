@@ -7,7 +7,7 @@ import { config } from "./config.js";
 import { migrate, pool } from "./db.js";
 import { registerMcpHttpRoutes } from "./mcpHttp.js";
 import { startDbActivitySampler } from "./monitoring.js";
-import { hardenDatabaseAccess } from "./platform.js";
+import { ensureSiteNetworks, hardenDatabaseAccess, startSiteNetworkReconciler } from "./platform.js";
 import { registerRoutes } from "./routes.js";
 
 declare module "fastify" {
@@ -110,6 +110,18 @@ try {
 } catch (err) {
   app.log.error({ err }, "Could not restrict database access");
 }
+try {
+  const changes = await ensureSiteNetworks();
+  if (changes.length > 0) {
+    app.log.info({ changes }, "Site networks reconciled");
+  }
+} catch (err) {
+  app.log.error({ err }, "Could not reconcile site networks");
+}
+startSiteNetworkReconciler(
+  (err) => app.log.error({ err }, "Site network reconcile failed"),
+  (changes) => app.log.warn({ changes }, "Site networks re-attached"),
+);
 startDbActivitySampler();
 await registerMcpHttpRoutes(app);
 await registerRoutes(app);

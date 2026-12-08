@@ -1,3 +1,5 @@
+# Managed by someting: replaced from templates/php/Dockerfile on every deploy
+# and recreate. Delete these two lines to keep local edits to this file.
 FROM php:8.3-apache
 RUN apt-get update \
   && apt-get install -y --no-install-recommends libpq-dev \
@@ -11,4 +13,11 @@ RUN apt-get update \
   && printf 'ServerTokens Prod\nServerSignature Off\nTraceEnable Off\n' > /etc/apache2/conf-enabled/zz-hardening.conf
 WORKDIR /var/www/html
 COPY . .
+# Apache and PHP run entirely as www-data (port 8080 needs no root; the php
+# image makes Apache's run/lock dirs writable for this). The web root is
+# root-owned and read-only (the base image leaves it world-writable), so code
+# cannot drop new .php files into it; writable data belongs in /data, which
+# the platform hands to www-data.
+RUN chown root:root /var/www/html && chmod 755 /var/www/html
+USER www-data
 EXPOSE 8080
