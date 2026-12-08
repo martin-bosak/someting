@@ -63,6 +63,8 @@ mkdir -p "${RELEASE_DIR}"
 tar -xzf "${ARCHIVE}" -C "${RELEASE_DIR}"
 ln -sfn "${RELEASE_DIR}" "${SITE_DIR}/current"
 
+bash "$(dirname "$0")/ensure-site-network.sh" "${SLUG}"
+
 (
   cd "${SITE_DIR}"
   docker compose --env-file "${SITE_DIR}/site.env" -p "site-${SLUG}" up -d --build --remove-orphans

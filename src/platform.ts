@@ -311,6 +311,13 @@ export async function deleteSiteBySlug(slug: string) {
     steps.push({ step: "docker rm -f", ok: rm.code === 0, output: rm.output });
   }
 
+  const networkRm = await removeSiteNetwork(slug);
+  steps.push({
+    step: "remove site network",
+    ok: networkRm.code === 0 || /not found/i.test(networkRm.output),
+    output: networkRm.output,
+  });
+
   const caddyHost = join(config.HOSTING_ROOT, "caddy", "sites", `${slug}.caddy`);
   const caddyPath = join(config.HOSTING_ROOT, "caddy", "paths", `${slug}.caddy`);
   await rm(caddyHost, { force: true });
@@ -714,6 +721,8 @@ export async function deploySiteBySlug(slug: string, options: DeployOptions = {}
   const site = await getSiteBySlug(slug);
   const trigger = options.trigger ?? "manual";
   await syncSiteEnv(site);
+  // Before the deployment row exists, so a failure here is reported, not left "running".
+  await ensureSiteNetworks([site.slug]);
   const deployment = await pool.query<{ id: string }>(
     "insert into deployments (site_id, status, trigger) values ($1, 'running', $2) returning id",
     [site.id, trigger],
@@ -955,6 +964,7 @@ export async function restartSiteBySlug(slug: string) {
 export async function recreateSiteBySlug(slug: string) {
   const site = await getSiteBySlug(slug);
   await syncSiteEnv(site);
+  await ensureSiteNetworks([site.slug]);
   const siteDir = join(config.HOSTING_ROOT, "sites", site.slug);
   const result = await runCommand(
     "docker",
@@ -1110,7 +1120,167 @@ async function syncSiteEnv(site: SiteRow) {
     `HEALTHCHECK_PATH=${shellQuote(site.healthcheck_path ?? "/")}\n` +
     `SERVICE_PORT=8080\n`;
   await writeFile(envPath, body, { mode: 0o600 });
+  await syncManagedBuildFiles(site, siteDir);
   await writeSiteHardening(site, siteDir);
+  await ensureSharedOwnership(site, siteDir);
+}
+
+const MANAGED_MARKER = "# Managed by someting";
+
+// Dockerfile and compose.yaml are copied from templates/<runtime>. Copies that
+// still start with the "Managed by someting" header follow the template on
+// every deploy/recreate, so template fixes (non-root user, per-site network)
+// reach existing sites; deleting the header keeps a hand-edited copy as is.
+async function syncManagedBuildFiles(site: SiteRow, siteDir: string) {
+  const templateDir = join(config.HOSTING_ROOT, "templates", site.runtime);
+  for (const file of ["Dockerfile", "compose.yaml"]) {
+    const template = await readFile(join(templateDir, file), "utf8").catch(() => null);
+    if (template === null) {
+      continue;
+    }
+    const target = join(siteDir, file);
+    const current = await readFile(target, "utf8").catch(() => null);
+    if (current !== null && !current.startsWith(MANAGED_MARKER)) {
+      continue;
+    }
+    const normalized = template.replace(/\r\n/g, "\n");
+    if (current !== normalized) {
+      await writeFile(target, normalized, { mode: 0o644 });
+    }
+  }
+}
+
+// The user each managed template runs as; /data (sites/<slug>/shared) must be
+// writable by it. html/static sites only serve files and never write /data.
+const RUNTIME_DATA_OWNER: Record<string, string> = { node: "1000:1000", python: "1000:1000", php: "33:33" };
+
+async function ensureSharedOwnership(site: SiteRow, siteDir: string) {
+  const owner = RUNTIME_DATA_OWNER[site.runtime];
+  const dockerfile = await readFile(join(siteDir, "Dockerfile"), "utf8").catch(() => "");
+  if (!owner || !dockerfile.startsWith(MANAGED_MARKER)) {
+    return;
+  }
+  const shared = join(siteDir, "shared");
+  await mkdir(shared, { recursive: true });
+  // Recursive on every run: a correct top directory can still hold files a
+  // root-run container wrote earlier. -h/-P: never follow symlinks a site may
+  // have planted in /data, so this root process only touches /data itself.
+  // -c lists what changed, so unchanged runs stay out of the activity log.
+  const result = await runCommand("chown", ["-R", "-h", "-P", "-c", owner, shared], 10 * 60 * 1000);
+  const changed = result.output.trim().split("\n").filter(Boolean).length;
+  if (result.code !== 0 || changed > 0) {
+    await recordActivity({
+      category: "site",
+      action: "Set data directory owner",
+      target: site.slug,
+      status: result.code === 0 ? "ok" : "error",
+      detail: result.code === 0 ? `${shared} -> ${owner} (${changed} entries)` : result.output.slice(-2000),
+    });
+  }
+}
+
+export function siteNetworkName(slug: string) {
+  return `site-${slug}-net`;
+}
+
+function sitePeers() {
+  return [
+    { container: config.CADDY_CONTAINER, alias: null },
+    { container: config.POSTGRES_CONTAINER, alias: "postgres" },
+  ];
+}
+
+async function containerNetworks(container: string): Promise<Set<string> | null> {
+  const result = await runCommand(
+    "docker",
+    ["inspect", "-f", "{{range $name, $net := .NetworkSettings.Networks}}{{$name}} {{end}}", container],
+    30_000,
+  );
+  if (result.code !== 0) {
+    return null;
+  }
+  return new Set(result.output.trim().split(/\s+/).filter(Boolean));
+}
+
+// Every site container sits on its own Docker network, shared only with Caddy
+// (to serve it) and Postgres (under its usual "postgres" name), so a
+// compromised site cannot reach the control plane, other sites or anything
+// else on the platform network. Docker keeps these attachments across
+// restarts but not when Caddy or Postgres is recreated, so this also runs at
+// startup and every 30 seconds. Idempotent; returns what it changed.
+export async function ensureSiteNetworks(onlySlugs?: string[]) {
+  const slugs =
+    onlySlugs ?? (await pool.query<{ slug: string }>("select slug from sites order by slug")).rows.map((row) => row.slug);
+  const changes: string[] = [];
+  if (slugs.length === 0) {
+    return changes;
+  }
+
+  const listed = await runCommand("docker", ["network", "ls", "--format", "{{.Name}}"], 30_000);
+  if (listed.code !== 0) {
+    throw new Error(`docker network ls failed: ${listed.output}`);
+  }
+  const existing = new Set(listed.output.trim().split(/\s+/).filter(Boolean));
+  for (const slug of slugs) {
+    const network = siteNetworkName(slug);
+    if (existing.has(network)) {
+      continue;
+    }
+    const created = await runCommand("docker", ["network", "create", "--label", `someting.site=${slug}`, network], 60_000);
+    if (created.code !== 0 && !/already exists/i.test(created.output)) {
+      throw new Error(`Could not create ${network}: ${created.output}`);
+    }
+    changes.push(`created ${network}`);
+  }
+
+  for (const peer of sitePeers()) {
+    const attached = await containerNetworks(peer.container);
+    if (!attached) {
+      throw new Error(`Container ${peer.container} not found; cannot attach it to site networks.`);
+    }
+    for (const slug of slugs) {
+      const network = siteNetworkName(slug);
+      if (attached.has(network)) {
+        continue;
+      }
+      const args = ["network", "connect", ...(peer.alias ? ["--alias", peer.alias] : []), network, peer.container];
+      const connected = await runCommand("docker", args, 60_000);
+      if (connected.code !== 0 && !/already exists/i.test(connected.output)) {
+        throw new Error(`Could not attach ${peer.container} to ${network}: ${connected.output}`);
+      }
+      changes.push(`attached ${peer.container} to ${network}`);
+    }
+  }
+  return changes;
+}
+
+async function removeSiteNetwork(slug: string) {
+  const network = siteNetworkName(slug);
+  for (const peer of sitePeers()) {
+    await runCommand("docker", ["network", "disconnect", "-f", network, peer.container], 60_000);
+  }
+  return runCommand("docker", ["network", "rm", network], 60_000);
+}
+
+export function startSiteNetworkReconciler(onError: (err: unknown) => void, onChange: (changes: string[]) => void) {
+  let running = false;
+  const timer = setInterval(async () => {
+    if (running) {
+      return;
+    }
+    running = true;
+    try {
+      const changes = await ensureSiteNetworks();
+      if (changes.length > 0) {
+        onChange(changes);
+      }
+    } catch (err) {
+      onError(err);
+    } finally {
+      running = false;
+    }
+  }, 30_000);
+  timer.unref();
 }
 
 const HARDENING_OVERRIDE = "compose.override.yaml";
@@ -1123,8 +1293,8 @@ const HARDENING_OVERRIDE = "compose.override.yaml";
 //  - no-new-privileges: setuid binaries cannot escalate inside the container
 //  - pids_limit: a fork bomb or runaway spawner cannot exhaust host PIDs
 //  - mem_limit: one site cannot push the whole VPS into OOM
-//  - cap_drop: capabilities no web app needs (NET_RAW also stops ARP/raw
-//    packet tricks against neighbours on the shared Docker network)
+//  - cap_drop: capabilities no web app needs (NET_RAW also stops raw-packet
+//    tricks against Caddy/Postgres on the site's network)
 async function writeSiteHardening(site: SiteRow, siteDir: string) {
   const overridePath = join(siteDir, HARDENING_OVERRIDE);
   const compose = await readFile(join(siteDir, "compose.yaml"), "utf8").catch(() => null);
@@ -1475,16 +1645,26 @@ export async function checkSiteHealth(slug: string, healthcheckPath = "/"): Prom
   let lastStatus: number | undefined;
 
   for (let i = 0; i < attempts; i++) {
-    try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(15_000) });
-      lastStatus = res.status;
-      if (res.ok) {
-        return { ok: true as const, status: res.status };
-      }
-      lastError = `HTTP ${res.status}`;
-    } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err);
+    // Probe from inside the Caddy container: it shares every site's network,
+    // the control plane deliberately does not. busybox wget follows redirects,
+    // prints each status line with -S and exits non-zero on 4xx/5xx.
+    const probe = await runCommand(
+      "docker",
+      ["exec", config.CADDY_CONTAINER, "wget", "-q", "-S", "-O", "/dev/null", "-T", "15", url],
+      30_000,
+    );
+    const statuses = [...probe.output.matchAll(/HTTP\/\d(?:\.\d)?\s+(\d{3})/g)].map((match) => Number(match[1]));
+    const status = statuses.length > 0 ? statuses[statuses.length - 1] : undefined;
+    if (status !== undefined) {
+      lastStatus = status;
     }
+    if (probe.code === 0) {
+      return { ok: true as const, status: status ?? 200 };
+    }
+    lastError =
+      status !== undefined
+        ? `HTTP ${status}`
+        : probe.output.trim().split("\n").pop() || `health probe exited with ${probe.code}`;
     if (i < attempts - 1) {
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
@@ -1517,6 +1697,7 @@ async function restorePreviousRelease(slug: string, previousCurrent: string | nu
     return false;
   }
   await runCommand("ln", ["-sfn", previousCurrent, join(siteDir, "current")]);
+  await ensureSiteNetworks([slug]);
   const up = await runCommand(
     "docker",
     ["compose", "--env-file", siteEnv, "-p", `site-${slug}`, "up", "-d", "--remove-orphans"],
@@ -1576,6 +1757,7 @@ export async function rollbackSiteBySlug(slug: string, releaseId: string) {
   }
 
   const siteEnv = join(siteDir, "site.env");
+  await ensureSiteNetworks([site.slug]);
   const up = await runCommand(
     "docker",
     ["compose", "--env-file", siteEnv, "-p", `site-${slug}`, "up", "-d", "--remove-orphans"],

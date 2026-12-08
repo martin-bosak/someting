@@ -1,3 +1,5 @@
+# Managed by someting: replaced from templates/python/compose.yaml on every deploy
+# and recreate. Delete these two lines to keep local edits to this file.
 services:
   app:
     container_name: site-${SITE_SLUG}
@@ -15,9 +17,12 @@ services:
       - ./shared:/data
     restart: unless-stopped
     networks:
-      - hosting
+      - site
 
 networks:
-  hosting:
+  # Each site gets its own network, shared only with the Caddy proxy and
+  # Postgres (alias "postgres"); the platform attaches both. Sites cannot
+  # reach each other or the control plane.
+  site:
     external: true
-    name: someting_hosting
+    name: site-${SITE_SLUG}-net

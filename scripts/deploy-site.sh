@@ -110,6 +110,8 @@ if [[ ! -f "${SITE_DIR}/Dockerfile" || ! -f "${SITE_DIR}/compose.yaml" ]]; then
   cp "${HOSTING_ROOT}/templates/${RUNTIME}/compose.yaml" "${SITE_DIR}/compose.yaml"
 fi
 
+bash "$(dirname "$0")/ensure-site-network.sh" "${SLUG}"
+
 if ! (
   cd "${SITE_DIR}"
   docker compose --env-file "${SITE_ENV}" -p "site-${SLUG}" up -d --build --remove-orphans
