@@ -26,8 +26,16 @@ export async function requireAdmin(request: FastifyRequest, reply: FastifyReply)
   const header = request.headers.authorization;
 
   if (header?.startsWith("Basic ")) {
+    if (isLoginThrottled(request)) {
+      return reply.code(429).header("Retry-After", "900").send("Too many failed login attempts. Try again later.");
+    }
+
     const decoded = Buffer.from(header.slice("Basic ".length), "base64").toString("utf8");
     const separator = decoded.indexOf(":");
+    if (separator < 0) {
+      recordLoginFailure(request);
+      return unauthorized(request, reply);
+    }
     const username = decoded.slice(0, separator);
     const password = decoded.slice(separator + 1);
 
@@ -35,6 +43,7 @@ export async function requireAdmin(request: FastifyRequest, reply: FastifyReply)
       return;
     }
 
+    recordLoginFailure(request);
     return unauthorized(request, reply);
   }
 
@@ -49,16 +58,112 @@ export async function requireAdmin(request: FastifyRequest, reply: FastifyReply)
   return reply.redirect(`/login?next=${encodeURIComponent(request.url)}`);
 }
 
-export function createSessionCookie(username: string, remember = false) {
+export function createSessionCookie(username: string, remember = false, secure = false) {
   const ttlSeconds = remember ? rememberTtlSeconds : sessionTtlSeconds;
   const expiresAt = Math.floor(Date.now() / 1000) + ttlSeconds;
   const payload = Buffer.from(JSON.stringify({ username, expiresAt })).toString("base64url");
   const signature = sign(payload);
-  return `${sessionCookieName}=${payload}.${signature}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${ttlSeconds}`;
+  return `${sessionCookieName}=${payload}.${signature}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${ttlSeconds}${secure ? "; Secure" : ""}`;
 }
 
-export function clearSessionCookie() {
-  return `${sessionCookieName}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`;
+export function clearSessionCookie(secure = false) {
+  return `${sessionCookieName}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure ? "; Secure" : ""}`;
+}
+
+/** Caddy terminates TLS and forwards X-Forwarded-Proto; mark the cookie Secure when the browser used HTTPS. */
+export function isHttpsRequest(request: FastifyRequest) {
+  return request.headers["x-forwarded-proto"] === "https";
+}
+
+/**
+ * Only same-origin relative paths are allowed as a post-login redirect.
+ * "//host" and "/\host" are protocol-relative URLs that browsers send off-site.
+ */
+export function safeRedirectPath(value: unknown, fallback = "/admin") {
+  if (typeof value !== "string" || !value.startsWith("/")) {
+    return fallback;
+  }
+  if (value.startsWith("//") || value.startsWith("/\\") || /[\r\n]/.test(value)) {
+    return fallback;
+  }
+  return value;
+}
+
+// Failed-login throttle: after maxFailures within the window, a client is
+// refused until the window passes. Keyed on the client IP Caddy forwards
+// (Caddy overwrites X-Forwarded-For for untrusted clients, so the outside
+// world cannot spoof it).
+const failureWindowMs = 15 * 60 * 1000;
+const maxFailures = 10;
+const loginFailures = new Map<string, { count: number; firstAt: number }>();
+
+function clientKey(request: FastifyRequest) {
+  const forwarded = request.headers["x-forwarded-for"];
+  const first = (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(",")[0]?.trim();
+  return first || request.ip;
+}
+
+export function isLoginThrottled(request: FastifyRequest) {
+  const entry = loginFailures.get(clientKey(request));
+  if (!entry) {
+    return false;
+  }
+  if (Date.now() - entry.firstAt > failureWindowMs) {
+    loginFailures.delete(clientKey(request));
+    return false;
+  }
+  return entry.count >= maxFailures;
+}
+
+export function recordLoginFailure(request: FastifyRequest) {
+  const key = clientKey(request);
+  const now = Date.now();
+  const entry = loginFailures.get(key);
+  if (!entry || now - entry.firstAt > failureWindowMs) {
+    loginFailures.set(key, { count: 1, firstAt: now });
+  } else {
+    entry.count += 1;
+  }
+  if (loginFailures.size > 10_000) {
+    for (const [k, v] of loginFailures) {
+      if (now - v.firstAt > failureWindowMs) loginFailures.delete(k);
+    }
+  }
+}
+
+export function clearLoginFailures(request: FastifyRequest) {
+  loginFailures.delete(clientKey(request));
+}
+
+const unsafeMethods = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+/**
+ * CSRF guard for state-changing requests. Sibling subdomains of the admin host
+ * count as "same-site", so SameSite=Lax alone does not stop a page on another
+ * hosted site from submitting admin forms with the session cookie. Browsers
+ * always send Sec-Fetch-Site and/or Origin on such requests; non-browser
+ * clients (curl, MCP, the CLI) send neither and are not affected.
+ */
+export function isCrossOriginUnsafeRequest(request: FastifyRequest) {
+  if (!unsafeMethods.has(request.method)) {
+    return false;
+  }
+
+  const fetchSite = request.headers["sec-fetch-site"];
+  if (typeof fetchSite === "string") {
+    return fetchSite !== "same-origin" && fetchSite !== "none";
+  }
+
+  const origin = request.headers.origin;
+  if (typeof origin === "string" && origin !== "") {
+    try {
+      return origin === "null" || new URL(origin).host !== request.headers.host;
+    } catch {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 async function hasValidSession(request: FastifyRequest) {

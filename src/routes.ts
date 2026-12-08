@@ -1,5 +1,14 @@
 import type { FastifyInstance } from "fastify";
-import { clearSessionCookie, createSessionCookie, verifyAdminCredentials } from "./auth.js";
+import {
+  clearLoginFailures,
+  clearSessionCookie,
+  createSessionCookie,
+  isHttpsRequest,
+  isLoginThrottled,
+  recordLoginFailure,
+  safeRedirectPath,
+  verifyAdminCredentials,
+} from "./auth.js";
 import { config } from "./config.js";
 import {
   findSitesForGithubPush,
@@ -142,24 +151,32 @@ export async function registerRoutes(app: FastifyInstance) {
   });
 
   app.get("/login", async (request, reply) => {
-    const next = typeof (request.query as { next?: string }).next === "string" ? (request.query as { next: string }).next : "/admin";
+    const next = safeRedirectPath((request.query as { next?: unknown }).next);
     return reply.type("text/html").send(renderLogin(next));
   });
 
   app.post("/login", async (request, reply) => {
     const body = request.body as { username?: string; password?: string; next?: string; remember?: string };
-    const next = body.next?.startsWith("/") ? body.next : "/admin";
+    const next = safeRedirectPath(body.next);
     const remember = body.remember === "true" || body.remember === "on";
 
+    if (isLoginThrottled(request)) {
+      return reply.code(429).type("text/html").send(renderLogin(next, "Too many failed attempts. Try again in 15 minutes."));
+    }
+
     if (!(await verifyAdminCredentials(body.username ?? "", body.password ?? ""))) {
+      recordLoginFailure(request);
       return reply.code(401).type("text/html").send(renderLogin(next, "Invalid username or password."));
     }
 
-    return reply.header("Set-Cookie", createSessionCookie(body.username ?? "", remember)).redirect(next);
+    clearLoginFailures(request);
+    return reply
+      .header("Set-Cookie", createSessionCookie(body.username ?? "", remember, isHttpsRequest(request)))
+      .redirect(next);
   });
 
-  app.post("/logout", async (_request, reply) => {
-    return reply.header("Set-Cookie", clearSessionCookie()).redirect("/login");
+  app.post("/logout", async (request, reply) => {
+    return reply.header("Set-Cookie", clearSessionCookie(isHttpsRequest(request))).redirect("/login");
   });
 
   app.get("/", async (_request, reply) => reply.redirect("/admin"));
