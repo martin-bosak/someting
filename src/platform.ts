@@ -1640,8 +1640,22 @@ export async function getBackupStatus(): Promise<BackupStatus> {
   }
   files.sort((a, b) => b.modifiedAt.getTime() - a.modifiedAt.getTime());
 
+  // The nightly job writes one dump per database plus postgres-globals-*;
+  // report the platform database's dump, falling back to any database dump.
+  const isDump = (file: BackupFileInfo) =>
+    file.name.startsWith("postgres-") &&
+    !file.name.startsWith("postgres-globals-") &&
+    (file.name.endsWith(".sql.gz") || file.name.endsWith(".dump"));
+  const platformDb = (() => {
+    try {
+      return decodeURIComponent(new URL(config.DATABASE_URL).pathname.slice(1));
+    } catch {
+      return "";
+    }
+  })();
   const latestPostgres =
-    files.find((file) => file.name.startsWith("postgres-") && (file.name.endsWith(".sql.gz") || file.name.endsWith(".dump"))) ??
+    (platformDb ? files.find((file) => isDump(file) && file.name.startsWith(`postgres-${platformDb}-`)) : undefined) ??
+    files.find(isDump) ??
     null;
 
   const stale = !latestPostgres || Date.now() - latestPostgres.modifiedAt.getTime() > 36 * 60 * 60 * 1000;
