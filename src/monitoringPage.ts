@@ -58,15 +58,22 @@ function renderGauges(snapshot: MonitoringSnapshot) {
   const { host } = snapshot;
   const cpu = host.cpuPercent ?? 0;
   const ram = host.memory.percent;
-  const disk = host.disk.percent;
   const load = host.loadAvg[0];
   const loadPct = host.cpuCount > 0 ? clamp((load / host.cpuCount) * 100) : 0;
+  const disks = host.disks?.length ? host.disks : host.disk ? [host.disk] : [];
+  const diskCards = disks
+    .map((disk, index) => {
+      const key = `disk-${index}`;
+      const label = disk.label || disk.path || "Disk";
+      const detail = diskDetail(disk);
+      return gaugeCard(label, disk.percent, detail, formatPct(disk.percent), key);
+    })
+    .join("");
 
   return `
     <div class="monitor-gauges">
       ${gaugeCard("CPU", cpu, `${host.cpuCount} cores`, formatPct(host.cpuPercent), "cpu")}
       ${gaugeCard("Memory", ram, `${formatBytes(host.memory.used)} / ${formatBytes(host.memory.total)}`, formatPct(ram), "ram")}
-      ${gaugeCard("Disk", disk, `${formatBytes(host.disk.used)} of ${formatBytes(host.disk.total)}`, formatPct(disk), "disk")}
       <article class="glass extra-card">
         <p class="eyebrow">Headroom</p>
         <dl class="extra-metrics">
@@ -78,7 +85,23 @@ function renderGauges(snapshot: MonitoringSnapshot) {
           </dd></div>
         </dl>
       </article>
+    </div>
+    <div class="monitor-disks" data-disk-count="${disks.length}">
+      <div class="panel-head disk-head">
+        <div>
+          <p class="eyebrow">Storage</p>
+          <h2>Disks &amp; volumes</h2>
+        </div>
+      </div>
+      <div class="monitor-disk-gauges">${diskCards || `<div class="chart-empty">No disk metrics.</div>`}</div>
     </div>`;
+}
+
+function diskDetail(disk: { used: number; total: number; path?: string }) {
+  const path = disk.path && disk.path.length > 42 ? `${disk.path.slice(0, 20)}…${disk.path.slice(-16)}` : disk.path || "";
+  return path
+    ? `${formatBytes(disk.used)} of ${formatBytes(disk.total)} · ${path}`
+    : `${formatBytes(disk.used)} of ${formatBytes(disk.total)}`;
 }
 
 function gaugeCard(label: string, percent: number, detail: string, readout: string, key: string) {
@@ -91,7 +114,7 @@ function gaugeCard(label: string, percent: number, detail: string, readout: stri
         <span>${escapeHtml(label)}</span>
       </div>
     </div>
-    <p class="gauge-detail" data-bind="${key}-detail">${escapeHtml(detail)}</p>
+    <p class="gauge-detail" data-bind="${key}-detail" title="${escapeHtml(detail)}">${escapeHtml(detail)}</p>
   </article>`;
 }
 
@@ -554,8 +577,13 @@ function renderMonitorStyles() {
     @starting-style {
       .glass { opacity: 0; transform: translateY(10px) scale(.985); }
     }
-    .monitor-gauges { display: grid; gap: 1rem; grid-column: 1 / -1; grid-template-columns: repeat(4, minmax(0, 1fr)); }
-    .gauge-card { align-items: center; display: grid; justify-items: center; text-align: center; }
+    .monitor-gauges { display: grid; gap: 1rem; grid-column: 1 / -1; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .monitor-disks { grid-column: 1 / -1; display: grid; gap: .85rem; min-width: 0; }
+    .disk-head { margin: 0; }
+    .disk-head h2 { font-size: 1.15rem; margin: .15rem 0 0; letter-spacing: -.02em; }
+    .monitor-disk-gauges { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); min-width: 0; }
+    .gauge-card { align-items: center; display: grid; justify-items: center; min-width: 0; overflow: hidden; text-align: center; }
+    .monitor-disk-gauges .gauge-card { animation: none; opacity: 1; transform: none; }
     .gauge {
       --p: 0;
       aspect-ratio: 1;
@@ -576,7 +604,15 @@ function renderMonitorStyles() {
     .gauge-center { display: grid; gap: .1rem; position: relative; z-index: 1; }
     .gauge-center strong { font-size: clamp(1.6rem, 3vw, 2.1rem); letter-spacing: -.06em; line-height: 1; }
     .gauge-center span { color: oklch(0.8 0.03 90 / .7); font-size: .72rem; font-weight: 800; letter-spacing: .12em; text-transform: uppercase; }
-    .gauge-detail { color: oklch(0.82 0.03 90 / .72); font-size: .8rem; margin: .55rem 0 0; }
+    .gauge-detail {
+      color: oklch(0.82 0.03 90 / .72);
+      font-size: .8rem;
+      margin: .55rem 0 0;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
     .extra-card .extra-metrics, .platform-card .extra-metrics {
       display: grid; gap: .65rem; margin: 0;
     }
@@ -709,7 +745,7 @@ function renderMonitorStyles() {
     .muted { color: oklch(0.8 0.03 90 / .55); }
     @media (max-width: 980px) {
       .monitor-head { grid-template-columns: 1fr; }
-      .monitor-gauges, .traffic-card, .users-card, .db-card, .db-list-card, .mix-card, .platform-card { grid-column: 1 / -1; }
+      .monitor-gauges, .monitor-disks, .traffic-card, .users-card, .db-card, .db-list-card, .mix-card, .platform-card { grid-column: 1 / -1; }
       .monitor-gauges { grid-template-columns: 1fr 1fr; }
     }
     @media (max-width: 620px) {
@@ -999,7 +1035,24 @@ function renderMonitorScript() {
       var host = snapshot.host || {};
       setGauge("cpu", host.cpuPercent || 0, formatPct(host.cpuPercent), (host.cpuCount || 0) + " cores");
       setGauge("ram", host.memory ? host.memory.percent : 0, formatPct(host.memory && host.memory.percent), formatBytes(host.memory && host.memory.used) + " / " + formatBytes(host.memory && host.memory.total));
-      setGauge("disk", host.disk ? host.disk.percent : 0, formatPct(host.disk && host.disk.percent), formatBytes(host.disk && host.disk.used) + " of " + formatBytes(host.disk && host.disk.total));
+      var disks = (host.disks && host.disks.length) ? host.disks : (host.disk ? [host.disk] : []);
+      function diskDetailText(disk) {
+        var path = disk.path || "";
+        if (path.length > 42) path = path.slice(0, 20) + "…" + path.slice(-16);
+        return formatBytes(disk.used) + " of " + formatBytes(disk.total) + (path ? " · " + path : "");
+      }
+      var diskMount = root.querySelector(".monitor-disk-gauges");
+      if (diskMount && diskMount.children.length !== disks.length) {
+        diskMount.innerHTML = disks.map(function (disk, index) {
+          var tone = pressureColor(disk.percent || 0);
+          var label = disk.label || disk.path || "Disk";
+          var detail = diskDetailText(disk);
+          return '<article class="glass gauge-card" data-gauge="disk-' + index + '"><div class="gauge" style="--p:' + Number(disk.percent || 0).toFixed(1) + '; --tone:' + tone + '"><div class="gauge-ring" aria-hidden="true"></div><div class="gauge-center"><strong data-bind="disk-' + index + '-readout">' + formatPct(disk.percent) + '</strong><span>' + esc(label) + '</span></div></div><p class="gauge-detail" data-bind="disk-' + index + '-detail" title="' + esc(detail) + '">' + esc(detail) + '</p></article>';
+        }).join("");
+      }
+      disks.forEach(function (disk, index) {
+        setGauge("disk-" + index, disk.percent || 0, formatPct(disk.percent), diskDetailText(disk));
+      });
       var loadEl = root.querySelector('[data-bind="load"]');
       if (loadEl) loadEl.innerHTML = (host.loadAvg && host.loadAvg[0] != null ? Number(host.loadAvg[0]).toFixed(2) : "—") + " <small>/ " + (host.cpuCount || 0) + "</small>";
       var swapEl = root.querySelector('[data-bind="swap"]');

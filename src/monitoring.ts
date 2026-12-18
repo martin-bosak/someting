@@ -31,13 +31,25 @@ const DB_RETENTION_DAYS = 35;
 const DB_ACTIVITY_CACHE_MS = 60_000;
 const DB_METRICS = ["queries", "rollbacks", "rowsRead", "rowsWritten"] as const;
 
+export type DiskMetrics = {
+  used: number;
+  total: number;
+  available: number;
+  percent: number;
+  path: string;
+  label: string;
+};
+
 export type HostMetrics = {
   cpuPercent: number | null;
   cpuCount: number;
   loadAvg: [number, number, number];
   memory: { used: number; total: number; available: number; percent: number };
   swap: { used: number; total: number; percent: number };
-  disk: { used: number; total: number; available: number; percent: number; path: string };
+  /** Primary disk (hosting root) — kept for older clients. */
+  disk: DiskMetrics;
+  /** All monitored filesystems (root, Docker volume, etc.). */
+  disks: DiskMetrics[];
   uptimeSec: number;
   hostname: string;
 };
@@ -136,9 +148,13 @@ export type MonitoringSnapshot = {
 
 type CpuSample = { idle: number; total: number };
 
+const DISK_CACHE_MS = 60_000;
+
 let lastCpu: CpuSample | null = null;
 let snapshotCache: { at: number; value: MonitoringSnapshot } | null = null;
 let inflight: Promise<MonitoringSnapshot> | null = null;
+let diskCache: { at: number; value: DiskMetrics[] } | null = null;
+let diskInflight: Promise<DiskMetrics[]> | null = null;
 
 export function colorForSiteIndex(index: number) {
   return SITE_PALETTE[index % SITE_PALETTE.length];
@@ -221,7 +237,15 @@ async function collectHostMetrics(): Promise<HostMetrics> {
   const cpuPercent = await sampleCpuPercent();
   const memory = readMemory();
   const swap = readSwap();
-  const disk = await readDisk(config.HOSTING_ROOT);
+  const disks = await collectDisks();
+  const disk = disks.find((entry) => entry.path === config.HOSTING_ROOT) ?? disks[0] ?? {
+    used: 0,
+    total: 0,
+    available: 0,
+    percent: 0,
+    path: config.HOSTING_ROOT,
+    label: "Hosting",
+  };
 
   return {
     cpuPercent,
@@ -230,6 +254,7 @@ async function collectHostMetrics(): Promise<HostMetrics> {
     memory,
     swap,
     disk,
+    disks,
     uptimeSec: os.uptime(),
     hostname: os.hostname(),
   };
@@ -345,7 +370,7 @@ function parseMeminfo(): Record<string, number> | null {
   return value;
 }
 
-async function readDisk(path: string) {
+async function readDisk(path: string, label: string): Promise<DiskMetrics> {
   try {
     const stats = await statfs(path);
     const total = Number(stats.blocks) * Number(stats.bsize);
@@ -357,10 +382,149 @@ async function readDisk(path: string) {
       available,
       percent: total > 0 ? clampPercent((used / total) * 100) : 0,
       path,
+      label,
     };
   } catch {
-    return { used: 0, total: 0, available: 0, percent: 0, path };
+    return { used: 0, total: 0, available: 0, percent: 0, path, label };
   }
+}
+
+function parseDfBytes(output: string): Array<{ total: number; used: number; available: number; percent: number; mount: string }> {
+  const rows: Array<{ total: number; used: number; available: number; percent: number; mount: string }> = [];
+  for (const line of output.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("Filesystem")) {
+      continue;
+    }
+    const parts = trimmed.split(/\s+/);
+    if (parts.length < 6) {
+      continue;
+    }
+    const total = Number(parts[1]);
+    const used = Number(parts[2]);
+    const available = Number(parts[3]);
+    const mount = parts.slice(5).join(" ");
+    if (!Number.isFinite(total) || total <= 0) {
+      continue;
+    }
+    rows.push({
+      total,
+      used: Number.isFinite(used) ? used : Math.max(0, total - available),
+      available: Number.isFinite(available) ? available : 0,
+      percent: clampPercent(((Number.isFinite(used) ? used : total - available) / total) * 100),
+      mount,
+    });
+  }
+  return rows;
+}
+
+function labelForHostMount(hostPath: string): string {
+  if (hostPath === "/") {
+    return "Root";
+  }
+  if (hostPath === "/var/lib/docker" || hostPath === "/var/lib/containerd") {
+    return "Docker volume";
+  }
+  const volume = hostPath.match(/^\/mnt\/(HC_Volume_[^/]+)$/i);
+  if (volume) {
+    return `Volume ${volume[1].replace(/^HC_Volume_/i, "")}`;
+  }
+  return hostPath;
+}
+
+/** Only top-level disks we care about — never overlayfs/container rootfs mounts. */
+function isMonitoredHostPath(hostPath: string): boolean {
+  if (hostPath === "/" || hostPath === "/var/lib/docker") {
+    return true;
+  }
+  return /^\/mnt\/HC_Volume_[^/]+$/i.test(hostPath);
+}
+
+function normalizeHostMount(mount: string): string | null {
+  if (!mount.startsWith("/host")) {
+    return null;
+  }
+  return mount === "/host" ? "/" : mount.slice("/host".length) || "/";
+}
+
+async function collectDisksFromHost(): Promise<DiskMetrics[]> {
+  // Control-plane "/" is a container overlay on the Docker volume — not the VPS root.
+  // Only df the two host paths we care about (avoids hundreds of overlayfs mounts).
+  const result = await runCommand(
+    "docker",
+    [
+      "run",
+      "--rm",
+      "--network",
+      "none",
+      "-v",
+      "/:/host:ro",
+      "--entrypoint",
+      "df",
+      "caddy:2-alpine",
+      "-B1",
+      "-P",
+      "/host",
+      "/host/var/lib/docker",
+    ],
+    20_000,
+  );
+  if (result.code !== 0) {
+    return [];
+  }
+
+  const preferred: DiskMetrics[] = [];
+  const seen = new Set<string>();
+
+  for (const row of parseDfBytes(result.output)) {
+    const hostPath = normalizeHostMount(row.mount);
+    if (!hostPath || !isMonitoredHostPath(hostPath)) {
+      continue;
+    }
+
+    const fingerprint = `${row.total}:${row.used}:${row.available}`;
+    if (seen.has(fingerprint)) {
+      continue;
+    }
+    seen.add(fingerprint);
+
+    preferred.push({
+      used: row.used,
+      total: row.total,
+      available: row.available,
+      percent: row.percent,
+      path: hostPath,
+      label: labelForHostMount(hostPath),
+    });
+  }
+
+  preferred.sort((a, b) => b.percent - a.percent);
+  return preferred;
+}
+
+async function collectDisks(): Promise<DiskMetrics[]> {
+  if (diskCache && Date.now() - diskCache.at < DISK_CACHE_MS) {
+    return diskCache.value;
+  }
+  if (diskInflight) {
+    return diskInflight;
+  }
+
+  diskInflight = (async () => {
+    try {
+      const fromHost = await collectDisksFromHost();
+      const value =
+        fromHost.length > 0
+          ? fromHost
+          : [await readDisk(config.HOSTING_ROOT, "Hosting")].filter((disk) => disk.total > 0);
+      diskCache = { at: Date.now(), value };
+      return value;
+    } finally {
+      diskInflight = null;
+    }
+  })();
+
+  return diskInflight;
 }
 
 async function collectDockerOverview(): Promise<DockerOverview | null> {
