@@ -79,6 +79,9 @@ someting-deploy.tar.gz
 # Local platform backups (deploy/backup-platform.ps1)
 _BACKUP/
 
+# Azure SQL dumps (creq / other cloud DB backups)
+AZURE/
+
 # parcel-bundler cache (https://parceljs.org/)
 .cache
 .parcel-cache

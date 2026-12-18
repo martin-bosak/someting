@@ -85,4 +85,20 @@ cat >/etc/cron.d/someting-backups <<EOF_CRON
 17 3 * * * ${DEPLOY_USER} ${HOSTING_ROOT}/bin/backup-postgres.sh >> ${HOSTING_ROOT}/logs/backup.log 2>&1
 EOF_CRON
 
+# Every site deploy rebuilds site-<slug>-app:latest (and with --pull refreshes the
+# base image), leaving the previous image untagged. Nothing else removes them, and
+# they filled the Docker volume on 2026-12-06. Dangling-only: never touches tagged
+# or in-use images, so base images stay cached for fast builds.
+cat >/etc/cron.d/someting-docker-prune <<EOF_CRON
+23 4 * * * root { date -Is; docker image prune -f; docker builder prune -f --filter until=168h; } >> ${HOSTING_ROOT}/logs/docker-prune.log 2>&1
+EOF_CRON
+
+# Cap the systemd journal (it reached 1.3 GB on the root disk).
+install -m 0755 -d /etc/systemd/journald.conf.d
+cat >/etc/systemd/journald.conf.d/someting.conf <<'EOF_JOURNALD'
+[Journal]
+SystemMaxUse=500M
+EOF_JOURNALD
+systemctl restart systemd-journald
+
 echo "Bootstrap complete. Copy .env from .env.example, then run: docker compose up -d --build"
