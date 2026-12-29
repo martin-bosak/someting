@@ -42,4 +42,4 @@ upload://my-page
 
 ## Redeploy
 
-Run the same upload command again. Each upload creates a new release and keeps the latest five releases.
+Run the same upload command again. Each upload creates a new release and keeps the one that was live before it, so you can roll back once.
