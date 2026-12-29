@@ -9,12 +9,13 @@ export function runCommand(
   command: string,
   args: string[],
   timeoutMs = 10 * 60 * 1000,
-  options: { cwd?: string } = {},
+  options: { cwd?: string; env?: Record<string, string> } = {},
 ): Promise<CommandResult> {
   return new Promise((resolve) => {
     const child = spawn(command, args, {
       stdio: ["ignore", "pipe", "pipe"],
       cwd: options.cwd,
+      env: options.env ? { ...process.env, ...options.env } : undefined,
     });
 
     let output = "";

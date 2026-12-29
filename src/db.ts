@@ -51,6 +51,11 @@ export async function migrate() {
     alter table sites
       add column if not exists last_health_error text;
 
+    -- Set while an operator has deliberately stopped the site, so it is not
+    -- reported as broken and a git push does not start it again.
+    alter table sites
+      add column if not exists stopped_at timestamptz;
+
     alter table sites
       add constraint sites_runtime_check
       check (runtime in ('php', 'node', 'python', 'static', 'html'));
