@@ -4,7 +4,7 @@ import os from "node:os";
 import { join } from "node:path";
 import { config } from "./config.js";
 import { pool } from "./db.js";
-import { getBackupStatus, type SiteRow } from "./platform.js";
+import { getBackupStatus, SYSTEM_DATABASES, type SiteRow } from "./platform.js";
 import { runCommand } from "./shell.js";
 
 const SITE_PALETTE = [
@@ -24,6 +24,21 @@ const HOURS_24 = 24;
 const DAYS_7 = 7;
 const LOG_TAIL_BYTES = 12 * 1024 * 1024;
 const SNAPSHOT_CACHE_MS = 4000;
+const HOUR_MS = 60 * 60 * 1000;
+const DB_DAYS = 30;
+const DB_SAMPLE_MS = 5 * 60 * 1000;
+const DB_RETENTION_DAYS = 35;
+const DB_ACTIVITY_CACHE_MS = 60_000;
+const DB_METRICS = ["queries", "rollbacks", "rowsRead", "rowsWritten"] as const;
+
+export type DiskMetrics = {
+  used: number;
+  total: number;
+  available: number;
+  percent: number;
+  path: string;
+  label: string;
+};
 
 export type HostMetrics = {
   cpuPercent: number | null;
@@ -31,7 +46,10 @@ export type HostMetrics = {
   loadAvg: [number, number, number];
   memory: { used: number; total: number; available: number; percent: number };
   swap: { used: number; total: number; percent: number };
-  disk: { used: number; total: number; available: number; percent: number; path: string };
+  /** Primary disk (hosting root) — kept for older clients. */
+  disk: DiskMetrics;
+  /** All monitored filesystems (root, Docker volume, etc.). */
+  disks: DiskMetrics[];
   uptimeSec: number;
   hostname: string;
 };
@@ -88,11 +106,37 @@ export type MonitoredSite = {
   traffic: SiteTraffic;
 };
 
+type DbMetric = (typeof DB_METRICS)[number];
+
+/** One array per metric, aligned with DbActivity.hours or DbActivity.days. */
+export type DbMetricSeries = Record<DbMetric, number[]>;
+
+export type DatabaseActivity = {
+  name: string;
+  color: string;
+  connections: number;
+  hourly: DbMetricSeries;
+  daily: DbMetricSeries;
+};
+
+export type DbActivity = {
+  timezone: string;
+  sampleMinutes: number;
+  /** Start of the oldest hour with data, or null before the second sample. */
+  trackingSince: string | null;
+  /** Hour bucket starts (epoch ms), oldest first — the last 24h incl. the current hour. */
+  hours: number[];
+  /** Calendar dates (YYYY-MM-DD in `timezone`), oldest first — the last 30 days incl. today. */
+  days: string[];
+  databases: DatabaseActivity[];
+};
+
 export type MonitoringSnapshot = {
   generatedAt: string;
   host: HostMetrics;
   docker: DockerOverview | null;
   postgresBytes: number | null;
+  dbActivity: DbActivity | null;
   backup: {
     stale: boolean;
     latestName: string | null;
@@ -104,9 +148,13 @@ export type MonitoringSnapshot = {
 
 type CpuSample = { idle: number; total: number };
 
+const DISK_CACHE_MS = 60_000;
+
 let lastCpu: CpuSample | null = null;
 let snapshotCache: { at: number; value: MonitoringSnapshot } | null = null;
 let inflight: Promise<MonitoringSnapshot> | null = null;
+let diskCache: { at: number; value: DiskMetrics[] } | null = null;
+let diskInflight: Promise<DiskMetrics[]> | null = null;
 
 export function colorForSiteIndex(index: number) {
   return SITE_PALETTE[index % SITE_PALETTE.length];
@@ -131,10 +179,11 @@ export async function getMonitoringSnapshot(force = false): Promise<MonitoringSn
 }
 
 async function collectSnapshot(): Promise<MonitoringSnapshot> {
-  const [host, docker, postgresBytes, backup, sitesResult, containers] = await Promise.all([
+  const [host, docker, postgresBytes, dbActivity, backup, sitesResult, containers] = await Promise.all([
     collectHostMetrics(),
     collectDockerOverview(),
     collectPostgresSize(),
+    getDbActivity().catch(() => null),
     getBackupStatus().catch(() => null),
     pool.query<SiteRow>("select * from sites order by slug"),
     collectContainerStats(),
@@ -171,6 +220,7 @@ async function collectSnapshot(): Promise<MonitoringSnapshot> {
     host,
     docker,
     postgresBytes,
+    dbActivity,
     backup: {
       stale: backup?.stale ?? true,
       latestName: latest?.name ?? null,
@@ -187,7 +237,15 @@ async function collectHostMetrics(): Promise<HostMetrics> {
   const cpuPercent = await sampleCpuPercent();
   const memory = readMemory();
   const swap = readSwap();
-  const disk = await readDisk(config.HOSTING_ROOT);
+  const disks = await collectDisks();
+  const disk = disks.find((entry) => entry.path === config.HOSTING_ROOT) ?? disks[0] ?? {
+    used: 0,
+    total: 0,
+    available: 0,
+    percent: 0,
+    path: config.HOSTING_ROOT,
+    label: "Hosting",
+  };
 
   return {
     cpuPercent,
@@ -196,6 +254,7 @@ async function collectHostMetrics(): Promise<HostMetrics> {
     memory,
     swap,
     disk,
+    disks,
     uptimeSec: os.uptime(),
     hostname: os.hostname(),
   };
@@ -311,7 +370,7 @@ function parseMeminfo(): Record<string, number> | null {
   return value;
 }
 
-async function readDisk(path: string) {
+async function readDisk(path: string, label: string): Promise<DiskMetrics> {
   try {
     const stats = await statfs(path);
     const total = Number(stats.blocks) * Number(stats.bsize);
@@ -323,10 +382,149 @@ async function readDisk(path: string) {
       available,
       percent: total > 0 ? clampPercent((used / total) * 100) : 0,
       path,
+      label,
     };
   } catch {
-    return { used: 0, total: 0, available: 0, percent: 0, path };
+    return { used: 0, total: 0, available: 0, percent: 0, path, label };
   }
+}
+
+function parseDfBytes(output: string): Array<{ total: number; used: number; available: number; percent: number; mount: string }> {
+  const rows: Array<{ total: number; used: number; available: number; percent: number; mount: string }> = [];
+  for (const line of output.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("Filesystem")) {
+      continue;
+    }
+    const parts = trimmed.split(/\s+/);
+    if (parts.length < 6) {
+      continue;
+    }
+    const total = Number(parts[1]);
+    const used = Number(parts[2]);
+    const available = Number(parts[3]);
+    const mount = parts.slice(5).join(" ");
+    if (!Number.isFinite(total) || total <= 0) {
+      continue;
+    }
+    rows.push({
+      total,
+      used: Number.isFinite(used) ? used : Math.max(0, total - available),
+      available: Number.isFinite(available) ? available : 0,
+      percent: clampPercent(((Number.isFinite(used) ? used : total - available) / total) * 100),
+      mount,
+    });
+  }
+  return rows;
+}
+
+function labelForHostMount(hostPath: string): string {
+  if (hostPath === "/") {
+    return "Root";
+  }
+  if (hostPath === "/var/lib/docker" || hostPath === "/var/lib/containerd") {
+    return "Docker volume";
+  }
+  const volume = hostPath.match(/^\/mnt\/(HC_Volume_[^/]+)$/i);
+  if (volume) {
+    return `Volume ${volume[1].replace(/^HC_Volume_/i, "")}`;
+  }
+  return hostPath;
+}
+
+/** Only top-level disks we care about — never overlayfs/container rootfs mounts. */
+function isMonitoredHostPath(hostPath: string): boolean {
+  if (hostPath === "/" || hostPath === "/var/lib/docker") {
+    return true;
+  }
+  return /^\/mnt\/HC_Volume_[^/]+$/i.test(hostPath);
+}
+
+function normalizeHostMount(mount: string): string | null {
+  if (!mount.startsWith("/host")) {
+    return null;
+  }
+  return mount === "/host" ? "/" : mount.slice("/host".length) || "/";
+}
+
+async function collectDisksFromHost(): Promise<DiskMetrics[]> {
+  // Control-plane "/" is a container overlay on the Docker volume — not the VPS root.
+  // Only df the two host paths we care about (avoids hundreds of overlayfs mounts).
+  const result = await runCommand(
+    "docker",
+    [
+      "run",
+      "--rm",
+      "--network",
+      "none",
+      "-v",
+      "/:/host:ro",
+      "--entrypoint",
+      "df",
+      "caddy:2-alpine",
+      "-B1",
+      "-P",
+      "/host",
+      "/host/var/lib/docker",
+    ],
+    20_000,
+  );
+  if (result.code !== 0) {
+    return [];
+  }
+
+  const preferred: DiskMetrics[] = [];
+  const seen = new Set<string>();
+
+  for (const row of parseDfBytes(result.output)) {
+    const hostPath = normalizeHostMount(row.mount);
+    if (!hostPath || !isMonitoredHostPath(hostPath)) {
+      continue;
+    }
+
+    const fingerprint = `${row.total}:${row.used}:${row.available}`;
+    if (seen.has(fingerprint)) {
+      continue;
+    }
+    seen.add(fingerprint);
+
+    preferred.push({
+      used: row.used,
+      total: row.total,
+      available: row.available,
+      percent: row.percent,
+      path: hostPath,
+      label: labelForHostMount(hostPath),
+    });
+  }
+
+  preferred.sort((a, b) => b.percent - a.percent);
+  return preferred;
+}
+
+async function collectDisks(): Promise<DiskMetrics[]> {
+  if (diskCache && Date.now() - diskCache.at < DISK_CACHE_MS) {
+    return diskCache.value;
+  }
+  if (diskInflight) {
+    return diskInflight;
+  }
+
+  diskInflight = (async () => {
+    try {
+      const fromHost = await collectDisksFromHost();
+      const value =
+        fromHost.length > 0
+          ? fromHost
+          : [await readDisk(config.HOSTING_ROOT, "Hosting")].filter((disk) => disk.total > 0);
+      diskCache = { at: Date.now(), value };
+      return value;
+    } finally {
+      diskInflight = null;
+    }
+  })();
+
+  return diskInflight;
 }
 
 async function collectDockerOverview(): Promise<DockerOverview | null> {
@@ -364,6 +562,272 @@ async function collectPostgresSize(): Promise<number | null> {
   } catch {
     return null;
   }
+}
+
+type DbStatRow = {
+  datname: string;
+  sampled_at: Date;
+  stats_reset: Date | null;
+  queries: string;
+  rollbacks: string;
+  rows_read: string;
+  rows_written: string;
+};
+
+type DbBucketRow = {
+  datname: string;
+  key: string;
+  queries: string;
+  rollbacks: string;
+  rows_read: string;
+  rows_written: string;
+};
+
+let dbSampling = false;
+let dbActivityCache: { at: number; value: DbActivity } | null = null;
+
+/**
+ * pg_stat_database only keeps lifetime counters, so every DB_SAMPLE_MS we diff
+ * them against the previous reading (db_stat_last) and add the delta to hourly
+ * buckets. Call from the web server only — the MCP stdio process imports this
+ * module too and must not sample.
+ */
+export function startDbActivitySampler() {
+  const run = async () => {
+    if (dbSampling) return;
+    dbSampling = true;
+    try {
+      await sampleDbActivity();
+    } catch (err) {
+      console.error("[monitoring] db activity sample failed:", err instanceof Error ? err.message : err);
+    } finally {
+      dbSampling = false;
+    }
+  };
+  void run();
+  setInterval(run, DB_SAMPLE_MS).unref();
+}
+
+async function sampleDbActivity() {
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    const current = await client.query<DbStatRow>(
+      `select datname, now() as sampled_at, stats_reset,
+              xact_commit + xact_rollback as queries,
+              xact_rollback as rollbacks,
+              tup_returned as rows_read,
+              tup_inserted + tup_updated + tup_deleted as rows_written
+         from pg_stat_database
+        where datname is not null and datname <> all($1::text[])`,
+      [[...SYSTEM_DATABASES]],
+    );
+    const previous = await client.query<DbStatRow>("select * from db_stat_last");
+    const previousByName = new Map(previous.rows.map((row) => [row.datname, row]));
+
+    const buckets: string[] = [];
+    const names: string[] = [];
+    const values: Record<DbMetric, number[]> = { queries: [], rollbacks: [], rowsRead: [], rowsWritten: [] };
+
+    for (const row of current.rows) {
+      const prev = previousByName.get(row.datname);
+      if (!prev) continue; // first reading of a database is only a baseline
+
+      const now = dbCounters(row);
+      const before = dbCounters(prev);
+      // A stats reset (or crash recovery) zeroes the counters: everything since is new.
+      const reset =
+        (row.stats_reset?.getTime() ?? null) !== (prev.stats_reset?.getTime() ?? null) ||
+        DB_METRICS.some((metric) => now[metric] < before[metric]);
+      const delta = Object.fromEntries(
+        DB_METRICS.map((metric) => [metric, reset ? now[metric] : now[metric] - before[metric]]),
+      ) as Record<DbMetric, number>;
+      if (DB_METRICS.every((metric) => delta[metric] === 0)) continue;
+
+      for (const slice of hourSlices(prev.sampled_at.getTime(), row.sampled_at.getTime())) {
+        buckets.push(new Date(slice.hour).toISOString());
+        names.push(row.datname);
+        for (const metric of DB_METRICS) {
+          values[metric].push(Math.round(delta[metric] * slice.end) - Math.round(delta[metric] * slice.start));
+        }
+      }
+    }
+
+    if (buckets.length) {
+      await client.query(
+        `insert into db_activity_hourly (bucket, datname, queries, rollbacks, rows_read, rows_written)
+         select * from unnest($1::timestamptz[], $2::text[], $3::bigint[], $4::bigint[], $5::bigint[], $6::bigint[])
+         on conflict (bucket, datname) do update set
+           queries = db_activity_hourly.queries + excluded.queries,
+           rollbacks = db_activity_hourly.rollbacks + excluded.rollbacks,
+           rows_read = db_activity_hourly.rows_read + excluded.rows_read,
+           rows_written = db_activity_hourly.rows_written + excluded.rows_written`,
+        [buckets, names, values.queries, values.rollbacks, values.rowsRead, values.rowsWritten],
+      );
+    }
+
+    const rows = current.rows;
+    await client.query(
+      `insert into db_stat_last (datname, sampled_at, stats_reset, queries, rollbacks, rows_read, rows_written)
+       select * from unnest($1::text[], $2::timestamptz[], $3::timestamptz[], $4::bigint[], $5::bigint[], $6::bigint[], $7::bigint[])
+       on conflict (datname) do update set
+         sampled_at = excluded.sampled_at,
+         stats_reset = excluded.stats_reset,
+         queries = excluded.queries,
+         rollbacks = excluded.rollbacks,
+         rows_read = excluded.rows_read,
+         rows_written = excluded.rows_written`,
+      [
+        rows.map((row) => row.datname),
+        rows.map((row) => row.sampled_at.toISOString()),
+        rows.map((row) => row.stats_reset?.toISOString() ?? null),
+        rows.map((row) => row.queries),
+        rows.map((row) => row.rollbacks),
+        rows.map((row) => row.rows_read),
+        rows.map((row) => row.rows_written),
+      ],
+    );
+    await client.query("delete from db_stat_last where datname <> all($1::text[])", [rows.map((row) => row.datname)]);
+    await client.query(`delete from db_activity_hourly where bucket < now() - interval '${DB_RETENTION_DAYS} days'`);
+    await client.query("commit");
+    dbActivityCache = null;
+  } catch (err) {
+    await client.query("rollback").catch(() => undefined);
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+function dbCounters(row: Pick<DbStatRow, "queries" | "rollbacks" | "rows_read" | "rows_written">): Record<DbMetric, number> {
+  return {
+    queries: Number(row.queries) || 0,
+    rollbacks: Number(row.rollbacks) || 0,
+    rowsRead: Number(row.rows_read) || 0,
+    rowsWritten: Number(row.rows_written) || 0,
+  };
+}
+
+/**
+ * Clock hours covered by [from, to) with the cumulative fraction of the span at
+ * each slice's start/end, so a delta spread with Math.round(delta * end) -
+ * Math.round(delta * start) sums back to exactly delta. Also spreads the gap
+ * after control-plane downtime instead of piling it into one hour.
+ */
+function hourSlices(from: number, to: number) {
+  const start = Math.max(from, to - DB_RETENTION_DAYS * 24 * HOUR_MS);
+  if (to <= start) {
+    return [{ hour: Math.floor(to / HOUR_MS) * HOUR_MS, start: 0, end: 1 }];
+  }
+  const slices: Array<{ hour: number; start: number; end: number }> = [];
+  for (let at = start; at < to; ) {
+    const hour = Math.floor(at / HOUR_MS) * HOUR_MS;
+    const next = Math.min(to, hour + HOUR_MS);
+    slices.push({ hour, start: (at - start) / (to - start), end: (next - start) / (to - start) });
+    at = next;
+  }
+  return slices;
+}
+
+async function getDbActivity(): Promise<DbActivity> {
+  if (dbActivityCache && Date.now() - dbActivityCache.at < DB_ACTIVITY_CACHE_MS) {
+    return dbActivityCache.value;
+  }
+  const value = await collectDbActivity();
+  dbActivityCache = { at: Date.now(), value };
+  return value;
+}
+
+async function collectDbActivity(): Promise<DbActivity> {
+  const timezone = config.MONITORING_TIMEZONE;
+  const [live, hourly, daily, meta] = await Promise.all([
+    pool.query<{ datname: string; connections: number }>(
+      `select datname, numbackends as connections
+         from pg_stat_database
+        where datname is not null and datname <> all($1::text[])
+        order by datname`,
+      [[...SYSTEM_DATABASES]],
+    ),
+    pool.query<DbBucketRow>(
+      `select datname, (extract(epoch from bucket) * 1000)::bigint::text as key,
+              queries, rollbacks, rows_read, rows_written
+         from db_activity_hourly
+        where bucket >= date_trunc('hour', now()) - interval '${HOURS_24 - 1} hours'`,
+    ),
+    pool.query<DbBucketRow>(
+      `select datname, to_char(bucket at time zone $1, 'YYYY-MM-DD') as key,
+              sum(queries) as queries, sum(rollbacks) as rollbacks,
+              sum(rows_read) as rows_read, sum(rows_written) as rows_written
+         from db_activity_hourly
+        where bucket >= now() - interval '${DB_DAYS + 1} days'
+        group by 1, 2`,
+      [timezone],
+    ),
+    pool.query<{ today: string; hour: string; since: Date | null }>(
+      `select to_char(now() at time zone $1, 'YYYY-MM-DD') as today,
+              (extract(epoch from date_trunc('hour', now())) * 1000)::bigint::text as hour,
+              (select min(bucket) from db_activity_hourly) as since`,
+      [timezone],
+    ),
+  ]);
+
+  const currentHour = Number(meta.rows[0].hour);
+  const hours = Array.from({ length: HOURS_24 }, (_, i) => currentHour - (HOURS_24 - 1 - i) * HOUR_MS);
+  const days = lastDays(meta.rows[0].today, DB_DAYS);
+
+  const databases: DatabaseActivity[] = live.rows.map((row, index) => ({
+    name: row.datname,
+    color: colorForSiteIndex(index),
+    connections: Number(row.connections) || 0,
+    hourly: emptyDbSeries(hours.length),
+    daily: emptyDbSeries(days.length),
+  }));
+  const byName = new Map(databases.map((db) => [db.name, db]));
+  fillDbSeries(hourly.rows, new Map(hours.map((t, i) => [String(t), i])), byName, "hourly");
+  fillDbSeries(daily.rows, new Map(days.map((day, i) => [day, i])), byName, "daily");
+
+  return {
+    timezone,
+    sampleMinutes: DB_SAMPLE_MS / 60_000,
+    trackingSince: meta.rows[0].since?.toISOString() ?? null,
+    hours,
+    days,
+    databases,
+  };
+}
+
+function emptyDbSeries(length: number): DbMetricSeries {
+  return {
+    queries: new Array<number>(length).fill(0),
+    rollbacks: new Array<number>(length).fill(0),
+    rowsRead: new Array<number>(length).fill(0),
+    rowsWritten: new Array<number>(length).fill(0),
+  };
+}
+
+function fillDbSeries(
+  rows: DbBucketRow[],
+  indexByKey: Map<string, number>,
+  byName: Map<string, DatabaseActivity>,
+  field: "hourly" | "daily",
+) {
+  for (const row of rows) {
+    const db = byName.get(row.datname);
+    const index = indexByKey.get(row.key);
+    if (!db || index == null) continue;
+    const counters = dbCounters(row);
+    for (const metric of DB_METRICS) {
+      db[field][metric][index] = counters[metric];
+    }
+  }
+}
+
+/** `count` calendar dates ending at `today` (YYYY-MM-DD); UTC date math keeps DST out of it. */
+function lastDays(today: string, count: number) {
+  const [y, m, d] = today.split("-").map(Number);
+  return Array.from({ length: count }, (_, i) =>
+    new Date(Date.UTC(y, m - 1, d - (count - 1 - i))).toISOString().slice(0, 10),
+  );
 }
 
 async function collectContainerStats(): Promise<ContainerStat[]> {

@@ -29,6 +29,7 @@ export function renderMonitoringPage(snapshot: MonitoringSnapshot) {
         <li><strong>Latency</strong> — average response time from Caddy access logs.</li>
         <li><strong>Container I/O</strong> — network and disk per site, plus Caddy/Postgres.</li>
         <li><strong>Postgres size &amp; backups</strong> — growth and freshness before the disk fills.</li>
+        <li><strong>Database activity</strong> — queries and rows read/written per database, sampled from <code>pg_stat_database</code>. Postgres counts transactions, so an ORM request or autocommit statement is one query.</li>
         <li><strong>Unique visitors</strong> — distinct client IPs, not just raw hits (assets inflate hits).</li>
       </ul>
     </div>
@@ -37,6 +38,7 @@ export function renderMonitoringPage(snapshot: MonitoringSnapshot) {
       ${renderGauges(snapshot)}
       ${renderTrafficPanel(snapshot)}
       ${renderUsersPanel(snapshot)}
+      ${renderDbPanel(snapshot)}
       ${renderSitesTable(snapshot)}
       ${renderPlatformRow(snapshot)}
     </section>
@@ -56,15 +58,22 @@ function renderGauges(snapshot: MonitoringSnapshot) {
   const { host } = snapshot;
   const cpu = host.cpuPercent ?? 0;
   const ram = host.memory.percent;
-  const disk = host.disk.percent;
   const load = host.loadAvg[0];
   const loadPct = host.cpuCount > 0 ? clamp((load / host.cpuCount) * 100) : 0;
+  const disks = host.disks?.length ? host.disks : host.disk ? [host.disk] : [];
+  const diskCards = disks
+    .map((disk, index) => {
+      const key = `disk-${index}`;
+      const label = disk.label || disk.path || "Disk";
+      const detail = diskDetail(disk);
+      return gaugeCard(label, disk.percent, detail, formatPct(disk.percent), key);
+    })
+    .join("");
 
   return `
     <div class="monitor-gauges">
       ${gaugeCard("CPU", cpu, `${host.cpuCount} cores`, formatPct(host.cpuPercent), "cpu")}
       ${gaugeCard("Memory", ram, `${formatBytes(host.memory.used)} / ${formatBytes(host.memory.total)}`, formatPct(ram), "ram")}
-      ${gaugeCard("Disk", disk, `${formatBytes(host.disk.used)} of ${formatBytes(host.disk.total)}`, formatPct(disk), "disk")}
       <article class="glass extra-card">
         <p class="eyebrow">Headroom</p>
         <dl class="extra-metrics">
@@ -76,7 +85,23 @@ function renderGauges(snapshot: MonitoringSnapshot) {
           </dd></div>
         </dl>
       </article>
+    </div>
+    <div class="monitor-disks" data-disk-count="${disks.length}">
+      <div class="panel-head disk-head">
+        <div>
+          <p class="eyebrow">Storage</p>
+          <h2>Disks &amp; volumes</h2>
+        </div>
+      </div>
+      <div class="monitor-disk-gauges">${diskCards || `<div class="chart-empty">No disk metrics.</div>`}</div>
     </div>`;
+}
+
+function diskDetail(disk: { used: number; total: number; path?: string }) {
+  const path = disk.path && disk.path.length > 42 ? `${disk.path.slice(0, 20)}…${disk.path.slice(-16)}` : disk.path || "";
+  return path
+    ? `${formatBytes(disk.used)} of ${formatBytes(disk.total)} · ${path}`
+    : `${formatBytes(disk.used)} of ${formatBytes(disk.total)}`;
 }
 
 function gaugeCard(label: string, percent: number, detail: string, readout: string, key: string) {
@@ -89,7 +114,7 @@ function gaugeCard(label: string, percent: number, detail: string, readout: stri
         <span>${escapeHtml(label)}</span>
       </div>
     </div>
-    <p class="gauge-detail" data-bind="${key}-detail">${escapeHtml(detail)}</p>
+    <p class="gauge-detail" data-bind="${key}-detail" title="${escapeHtml(detail)}">${escapeHtml(detail)}</p>
   </article>`;
 }
 
@@ -135,6 +160,58 @@ function renderUsersPanel(snapshot: MonitoringSnapshot) {
     </div>
     <p class="chart-foot">Unique client IPs from Caddy access logs — a proxy for people, not hits.</p>
     <div id="users-bars">${renderUserBars(snapshot, "unique15m", new Set())}</div>
+  </section>`;
+}
+
+// Chart, chips and table are filled by renderDb() in the page script.
+function renderDbPanel(snapshot: MonitoringSnapshot) {
+  const unavailable = snapshot.dbActivity
+    ? ""
+    : `<div class="chart-empty">Database activity is unavailable right now.</div>`;
+  return `<section class="glass db-card">
+    <div class="panel-head">
+      <div>
+        <p class="eyebrow">Database</p>
+        <h2>Activity over time</h2>
+      </div>
+      <div class="panel-controls">
+        <div class="seg" role="group" aria-label="Database metric">
+          <button type="button" class="seg-btn is-on" data-db-metric="queries">Queries</button>
+          <button type="button" class="seg-btn" data-db-metric="rowsWritten">Writes</button>
+          <button type="button" class="seg-btn" data-db-metric="rowsRead">Reads</button>
+        </div>
+        <div class="seg" role="group" aria-label="Database time range">
+          <button type="button" class="seg-btn is-on" data-db-range="24h">24h</button>
+          <button type="button" class="seg-btn" data-db-range="7d">7d</button>
+          <button type="button" class="seg-btn" data-db-range="30d">30d</button>
+        </div>
+      </div>
+    </div>
+    <div class="chip-row" id="db-filters"></div>
+    <div class="chart-wrap" id="db-chart">${unavailable}</div>
+    <p class="chart-foot" data-bind="db-foot"></p>
+  </section>
+  <section class="glass db-list-card">
+    <div class="panel-head">
+      <div>
+        <p class="eyebrow">Per database</p>
+        <h2>Last 24h</h2>
+      </div>
+    </div>
+    <div class="table-scroll">
+      <table class="monitor-table db-table">
+        <thead>
+          <tr>
+            <th>Database</th>
+            <th title="Open connections right now">Conn</th>
+            <th>Queries</th>
+            <th>Writes</th>
+            <th title="Share of transactions that rolled back. Python pools (SQLAlchemy) roll back read-only sessions, so a high share is not always an error.">Rollback</th>
+          </tr>
+        </thead>
+        <tbody id="db-body"></tbody>
+      </table>
+    </div>
   </section>`;
 }
 
@@ -500,8 +577,13 @@ function renderMonitorStyles() {
     @starting-style {
       .glass { opacity: 0; transform: translateY(10px) scale(.985); }
     }
-    .monitor-gauges { display: grid; gap: 1rem; grid-column: 1 / -1; grid-template-columns: repeat(4, minmax(0, 1fr)); }
-    .gauge-card { align-items: center; display: grid; justify-items: center; text-align: center; }
+    .monitor-gauges { display: grid; gap: 1rem; grid-column: 1 / -1; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .monitor-disks { grid-column: 1 / -1; display: grid; gap: .85rem; min-width: 0; }
+    .disk-head { margin: 0; }
+    .disk-head h2 { font-size: 1.15rem; margin: .15rem 0 0; letter-spacing: -.02em; }
+    .monitor-disk-gauges { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); min-width: 0; }
+    .gauge-card { align-items: center; display: grid; justify-items: center; min-width: 0; overflow: hidden; text-align: center; }
+    .monitor-disk-gauges .gauge-card { animation: none; opacity: 1; transform: none; }
     .gauge {
       --p: 0;
       aspect-ratio: 1;
@@ -522,7 +604,15 @@ function renderMonitorStyles() {
     .gauge-center { display: grid; gap: .1rem; position: relative; z-index: 1; }
     .gauge-center strong { font-size: clamp(1.6rem, 3vw, 2.1rem); letter-spacing: -.06em; line-height: 1; }
     .gauge-center span { color: oklch(0.8 0.03 90 / .7); font-size: .72rem; font-weight: 800; letter-spacing: .12em; text-transform: uppercase; }
-    .gauge-detail { color: oklch(0.82 0.03 90 / .72); font-size: .8rem; margin: .55rem 0 0; }
+    .gauge-detail {
+      color: oklch(0.82 0.03 90 / .72);
+      font-size: .8rem;
+      margin: .55rem 0 0;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
     .extra-card .extra-metrics, .platform-card .extra-metrics {
       display: grid; gap: .65rem; margin: 0;
     }
@@ -548,6 +638,11 @@ function renderMonitorStyles() {
     }
     .traffic-card { grid-column: span 8; }
     .users-card { grid-column: span 4; }
+    .db-card { grid-column: span 8; }
+    .db-list-card { grid-column: span 4; }
+    .panel-controls { display: flex; flex-wrap: wrap; gap: .4rem; justify-content: flex-end; }
+    .db-table th, .db-table td { padding-left: .35rem; padding-right: .35rem; white-space: nowrap; }
+    .db-table th:not(:first-child), .db-table td:not(:first-child) { text-align: right; }
     .table-card { grid-column: 1 / -1; }
     .mix-card { grid-column: span 4; }
     .platform-card { grid-column: span 8; }
@@ -650,7 +745,7 @@ function renderMonitorStyles() {
     .muted { color: oklch(0.8 0.03 90 / .55); }
     @media (max-width: 980px) {
       .monitor-head { grid-template-columns: 1fr; }
-      .monitor-gauges, .traffic-card, .users-card, .mix-card, .platform-card { grid-column: 1 / -1; }
+      .monitor-gauges, .monitor-disks, .traffic-card, .users-card, .db-card, .db-list-card, .mix-card, .platform-card { grid-column: 1 / -1; }
       .monitor-gauges { grid-template-columns: 1fr 1fr; }
     }
     @media (max-width: 620px) {
@@ -675,9 +770,11 @@ function renderMonitorScript() {
       hidden: {},
       range: "24h",
       users: "unique15m",
+      db: { metric: "queries", range: "24h", hidden: {} },
       paused: false,
       timer: null
     };
+    var DB_METRIC_LABELS = { queries: "queries", rowsWritten: "rows written", rowsRead: "rows read" };
 
     function visibleSites(snapshot) {
       return (snapshot.sites || []).filter(function (s) { return !state.hidden[s.slug]; });
@@ -709,6 +806,15 @@ function renderMonitorScript() {
     }
     function esc(v) {
       return String(v == null ? "" : v).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+    }
+    function formatCompact(n) {
+      return Number(n || 0).toLocaleString("en-GB", { notation: "compact", maximumFractionDigits: 1 });
+    }
+    function dayLabel(day, style) {
+      var d = new Date(day + "T12:00:00Z");
+      if (style === "short") return d.toLocaleDateString("en-GB", { weekday: "short" });
+      if (style === "date") return d.toLocaleDateString("en-GB", { day: "numeric", month: "short" });
+      return d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short" });
     }
 
     function setGauge(key, percent, readout, detail) {
@@ -810,12 +916,143 @@ function renderMonitorScript() {
       }).join("");
     }
 
+    // Stacked bars like the hits chart; tick labels anchor to the newest bar.
+    function stackedBarsSvg(series, ticks, titles, step, unit, aria) {
+      var n = ticks.length;
+      var stacked = [];
+      for (var i = 0; i < n; i++) {
+        var sum = 0;
+        for (var s = 0; s < series.length; s++) sum += series[s].values[i] || 0;
+        stacked.push(sum);
+      }
+      var max = Math.max(1, Math.max.apply(null, stacked));
+      var w = 720, h = 220, padL = 8, padR = 8, padT = 16, padB = 28;
+      var innerW = w - padL - padR, innerH = h - padT - padB;
+      var gap = n > 12 ? 0.28 : 0.34, slot = innerW / n, barW = slot * (1 - gap);
+      var bars = "";
+      for (i = 0; i < n; i++) {
+        var y = padT + innerH;
+        var x = padL + i * slot + (slot - barW) / 2;
+        for (s = 0; s < series.length; s++) {
+          var value = series[s].values[i] || 0;
+          if (value <= 0) continue;
+          var bh = (value / max) * innerH;
+          y -= bh;
+          bars += '<rect x="' + x.toFixed(2) + '" y="' + y.toFixed(2) + '" width="' + barW.toFixed(2) + '" height="' + bh.toFixed(2) + '" rx="3" fill="' + series[s].color + '"><title>' + esc(series[s].name) + " · " + esc(titles[i]) + " · " + value.toLocaleString("en-GB") + " " + esc(unit) + "</title></rect>";
+        }
+      }
+      var labels = "";
+      for (i = 0; i < n; i++) {
+        if ((n - 1 - i) % step !== 0) continue;
+        labels += '<text x="' + (padL + i * slot + slot / 2).toFixed(1) + '" y="' + (h - 8) + '" text-anchor="middle">' + esc(ticks[i]) + "</text>";
+      }
+      return '<svg class="hits-svg" viewBox="0 0 ' + w + " " + h + '" role="img" aria-label="' + esc(aria) + '"><line class="axis" x1="' + padL + '" x2="' + (w - padR) + '" y1="' + (padT + innerH) + '" y2="' + (padT + innerH) + '" />' + bars + labels + "</svg>";
+    }
+
+    function dbWindow(activity) {
+      if (state.db.range === "24h") {
+        return {
+          key: "hourly", from: 0, step: 3, unit: "hour",
+          ticks: activity.hours.map(function (t) { return formatTick(t, "24h"); }),
+          titles: activity.hours.map(function (t) { return new Date(t).toLocaleString("en-GB", { weekday: "short", hour: "2-digit", minute: "2-digit" }); })
+        };
+      }
+      var n = state.db.range === "7d" ? 7 : 30;
+      var days = activity.days.slice(-n);
+      return {
+        key: "daily", from: activity.days.length - days.length, step: n > 7 ? 5 : 1, unit: "day",
+        ticks: days.map(function (d) { return dayLabel(d, n > 7 ? "date" : "short"); }),
+        titles: days.map(function (d) { return dayLabel(d, "full"); })
+      };
+    }
+
+    function renderDbChips(activity) {
+      var mount = document.getElementById("db-filters");
+      if (!mount) return;
+      var names = activity.databases.map(function (db) { return db.name; }).join("|");
+      if (mount.getAttribute("data-names") === names) return;
+      mount.setAttribute("data-names", names);
+      var anyHidden = activity.databases.some(function (db) { return state.db.hidden[db.name]; });
+      mount.innerHTML = '<button type="button" class="site-chip' + (anyHidden ? "" : " is-on") + '" data-db-filter="all">All</button> ' + activity.databases.map(function (db) {
+        return '<button type="button" class="site-chip' + (state.db.hidden[db.name] ? "" : " is-on") + '" data-db="' + esc(db.name) + '" style="--site:' + db.color + '"><span class="chip-swatch"></span>' + esc(db.name) + "</button>";
+      }).join(" ");
+    }
+
+    function renderDbTable(activity) {
+      var body = document.getElementById("db-body");
+      if (!body) return;
+      if (!activity || !activity.databases.length) {
+        body.innerHTML = '<tr><td colspan="5" class="muted">No databases.</td></tr>';
+        return;
+      }
+      function total(values) { return values.reduce(function (a, v) { return a + v; }, 0); }
+      var rows = activity.databases.map(function (db) {
+        var queries = total(db.hourly.queries);
+        return { db: db, queries: queries, writes: total(db.hourly.rowsWritten), rollbackPct: queries ? (total(db.hourly.rollbacks) / queries) * 100 : null };
+      }).sort(function (a, b) { return b.queries - a.queries || a.db.name.localeCompare(b.db.name); });
+      body.innerHTML = rows.map(function (r) {
+        var dim = state.db.hidden[r.db.name] ? ' style="opacity:.4"' : "";
+        var rollback = r.rollbackPct == null ? "—" : r.rollbackPct.toFixed(r.rollbackPct < 10 ? 1 : 0) + "%";
+        return "<tr" + dim + '><td><span class="site-dot" style="background:' + r.db.color + '"></span><strong>' + esc(r.db.name) + "</strong></td><td>" + r.db.connections + '</td><td title="' + r.queries.toLocaleString("en-GB") + '">' + formatCompact(r.queries) + '</td><td title="' + r.writes.toLocaleString("en-GB") + '">' + formatCompact(r.writes) + "</td><td>" + rollback + "</td></tr>";
+      }).join("");
+    }
+
+    function renderDb(snapshot) {
+      var wrap = document.getElementById("db-chart");
+      if (!wrap) return;
+      var activity = snapshot.dbActivity;
+      var foot = root.querySelector('[data-bind="db-foot"]');
+      renderDbTable(activity);
+      if (!activity || !activity.databases.length) {
+        wrap.innerHTML = '<div class="chart-empty">' + (activity ? "No databases yet." : "Database activity is unavailable right now.") + "</div>";
+        if (foot) foot.textContent = "";
+        return;
+      }
+      renderDbChips(activity);
+      var win = dbWindow(activity);
+      var label = DB_METRIC_LABELS[state.db.metric];
+      var series = activity.databases.filter(function (db) { return !state.db.hidden[db.name]; }).map(function (db) {
+        return { name: db.name, color: db.color, values: db[win.key][state.db.metric].slice(win.from) };
+      });
+      wrap.innerHTML = stackedBarsSvg(series, win.ticks, win.titles, win.step, label, "Database " + label + " per " + win.unit);
+      var sum = 0, peak = 0;
+      for (var i = 0; i < win.ticks.length; i++) {
+        var bar = 0;
+        for (var s = 0; s < series.length; s++) bar += series[s].values[i] || 0;
+        sum += bar;
+        peak = Math.max(peak, bar);
+      }
+      if (foot) {
+        var since = activity.trackingSince
+          ? "tracking since " + new Date(activity.trackingSince).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })
+          : "first numbers arrive with the next sample (every " + activity.sampleMinutes + " min)";
+        foot.textContent = formatCompact(sum) + " " + label + " · peak " + formatCompact(peak) + "/" + win.unit + " · " + since + (win.key === "daily" ? " · days in " + activity.timezone : "");
+      }
+    }
+
     function applySnapshot(snapshot) {
       state.snapshot = snapshot;
       var host = snapshot.host || {};
       setGauge("cpu", host.cpuPercent || 0, formatPct(host.cpuPercent), (host.cpuCount || 0) + " cores");
       setGauge("ram", host.memory ? host.memory.percent : 0, formatPct(host.memory && host.memory.percent), formatBytes(host.memory && host.memory.used) + " / " + formatBytes(host.memory && host.memory.total));
-      setGauge("disk", host.disk ? host.disk.percent : 0, formatPct(host.disk && host.disk.percent), formatBytes(host.disk && host.disk.used) + " of " + formatBytes(host.disk && host.disk.total));
+      var disks = (host.disks && host.disks.length) ? host.disks : (host.disk ? [host.disk] : []);
+      function diskDetailText(disk) {
+        var path = disk.path || "";
+        if (path.length > 42) path = path.slice(0, 20) + "…" + path.slice(-16);
+        return formatBytes(disk.used) + " of " + formatBytes(disk.total) + (path ? " · " + path : "");
+      }
+      var diskMount = root.querySelector(".monitor-disk-gauges");
+      if (diskMount && diskMount.children.length !== disks.length) {
+        diskMount.innerHTML = disks.map(function (disk, index) {
+          var tone = pressureColor(disk.percent || 0);
+          var label = disk.label || disk.path || "Disk";
+          var detail = diskDetailText(disk);
+          return '<article class="glass gauge-card" data-gauge="disk-' + index + '"><div class="gauge" style="--p:' + Number(disk.percent || 0).toFixed(1) + '; --tone:' + tone + '"><div class="gauge-ring" aria-hidden="true"></div><div class="gauge-center"><strong data-bind="disk-' + index + '-readout">' + formatPct(disk.percent) + '</strong><span>' + esc(label) + '</span></div></div><p class="gauge-detail" data-bind="disk-' + index + '-detail" title="' + esc(detail) + '">' + esc(detail) + '</p></article>';
+        }).join("");
+      }
+      disks.forEach(function (disk, index) {
+        setGauge("disk-" + index, disk.percent || 0, formatPct(disk.percent), diskDetailText(disk));
+      });
       var loadEl = root.querySelector('[data-bind="load"]');
       if (loadEl) loadEl.innerHTML = (host.loadAvg && host.loadAvg[0] != null ? Number(host.loadAvg[0]).toFixed(2) : "—") + " <small>/ " + (host.cpuCount || 0) + "</small>";
       var swapEl = root.querySelector('[data-bind="swap"]');
@@ -851,6 +1088,7 @@ function renderMonitorScript() {
       renderChart(snapshot);
       renderUsers(snapshot);
       renderTable(snapshot);
+      renderDb(snapshot);
     }
 
     function paint(fn) {
@@ -898,6 +1136,37 @@ function renderMonitorScript() {
         paint(function () { renderUsers(state.snapshot); });
       });
     });
+
+    var dbFiltersEl = document.getElementById("db-filters");
+    if (dbFiltersEl) dbFiltersEl.addEventListener("click", function (ev) {
+      var t = ev.target;
+      var btn = t && t.closest ? t.closest("button") : null;
+      if (!btn) return;
+      if (btn.getAttribute("data-db-filter") === "all") {
+        state.db.hidden = {};
+      } else {
+        var name = btn.getAttribute("data-db");
+        if (!name) return;
+        state.db.hidden[name] = !state.db.hidden[name];
+      }
+      dbFiltersEl.removeAttribute("data-names");
+      paint(function () { renderDb(state.snapshot); });
+    });
+    root.querySelectorAll("[data-db-metric]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        state.db.metric = btn.getAttribute("data-db-metric");
+        root.querySelectorAll("[data-db-metric]").forEach(function (b) { b.classList.toggle("is-on", b === btn); });
+        paint(function () { renderDb(state.snapshot); });
+      });
+    });
+    root.querySelectorAll("[data-db-range]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        state.db.range = btn.getAttribute("data-db-range");
+        root.querySelectorAll("[data-db-range]").forEach(function (b) { b.classList.toggle("is-on", b === btn); });
+        paint(function () { renderDb(state.snapshot); });
+      });
+    });
+    renderDb(state.snapshot);
 
     var pauseBtn = document.getElementById("monitor-pause");
     var liveDot = document.querySelector("[data-live]");

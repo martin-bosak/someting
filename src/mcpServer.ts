@@ -24,6 +24,8 @@ import {
   readSiteStorageFile,
   recreateSiteBySlug,
   restartSiteBySlug,
+  startSiteBySlug,
+  stopSiteBySlug,
   updateSiteMetadata,
   writeDeployAuthBySlug,
   writeSiteEnvBySlug,
@@ -304,7 +306,7 @@ export function createMcpServer() {
     {
       title: "Read deploy auth",
       description:
-        "Read Git deploy credentials configured for a site (https-token, ssh-key, or none). Treat returned token/private_key as secrets.",
+        "Read Git deploy credentials configured for a site (global, https-token, ssh-key, or none). global means the platform-wide GitHub token set on the admin Config page, whose value is never returned. Treat returned token/private_key as secrets.",
       inputSchema: {
         slug: z.string().min(1),
       },
@@ -317,10 +319,10 @@ export function createMcpServer() {
     {
       title: "Write deploy auth",
       description:
-        "Set Git deploy credentials for a site. mode=none clears credentials; mode=https-token requires token (and optional username); mode=ssh-key requires private_key.",
+        "Set Git deploy credentials for a site. mode=global (the default) removes the site's own credentials and uses the platform-wide GitHub token (admin Config page) for https://github.com repos; mode=none removes them and uses no credentials at all; mode=https-token requires token (and optional username); mode=ssh-key requires private_key.",
       inputSchema: {
         slug: z.string().min(1),
-        mode: z.enum(["none", "https-token", "ssh-key"]),
+        mode: z.enum(["global", "none", "https-token", "ssh-key"]),
         username: z.string().optional(),
         token: z.string().optional(),
         private_key: z.string().optional(),
@@ -345,6 +347,34 @@ export function createMcpServer() {
       },
     },
     async ({ slug }) => text(await restartSiteBySlug(slug)),
+  );
+
+  server.registerTool(
+    "stop_site",
+    {
+      title: "Stop site",
+      description:
+        "Take a site offline: stops its container and keeps it stopped, also after a server reboot. Files, database and releases are kept. Visitors get an error until start_site, and GitHub pushes do not deploy it while it is stopped.",
+      inputSchema: {
+        slug: z.string().min(1),
+      },
+      annotations: {
+        destructiveHint: true,
+      },
+    },
+    async ({ slug }) => text(await stopSiteBySlug(slug)),
+  );
+
+  server.registerTool(
+    "start_site",
+    {
+      title: "Start site",
+      description: "Start a stopped site on its current release and check its health. Does NOT pick up .env changes; use recreate_site for that.",
+      inputSchema: {
+        slug: z.string().min(1),
+      },
+    },
+    async ({ slug }) => text(await startSiteBySlug(slug)),
   );
 
   server.registerTool(
@@ -596,7 +626,7 @@ export function createMcpServer() {
     {
       title: "Get monitoring snapshot",
       description:
-        "Host CPU, RAM, disk, load, swap; per-site unique visitors and hits over time; container stats; Postgres size; backup freshness.",
+        "Host CPU, RAM, disk, load, swap; per-site unique visitors and hits over time; per-database queries and row reads/writes per hour and day; container stats; Postgres size; backup freshness.",
     },
     async () => text(await getMonitoringSnapshot()),
   );

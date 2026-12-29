@@ -32,6 +32,18 @@ Container logs are capped by `bootstrap-vps.sh`, which writes
 `log-opts: { max-size: 10m, max-file: 3 }`. If you provisioned before this was
 added, create that file and `systemctl restart docker` (bounces containers).
 
+Old images are pruned daily. Each site deploy rebuilds `site-<slug>-app:latest`
+(with `build --pull` it also refreshes the base image) and leaves the previous
+image untagged ("dangling"). Nothing removed those, and on 2026-12-06 ~22 GB of
+them filled the 40 GB Docker volume. `bootstrap-vps.sh` now installs
+`/etc/cron.d/someting-docker-prune` (04:23 daily, dangling images + build cache
+older than 7 days, log in `logs/docker-prune.log`) and caps the systemd journal
+at 500 MB via `/etc/systemd/journald.conf.d/someting.conf`. Rollback does not
+need old images: it re-points `current` and runs `compose up` on the live image.
+
+Site releases live on the root disk under `sites/<slug>/releases` (last 5 kept).
+A site whose repository carries large content multiplies that by 5.
+
 **On a small root disk (for example a 38 GB Hetzner root), move Docker storage to
 an attached volume.** Do not just set `data-root` — that misses the containerd
 data. Bind-mount both directories so no daemon config depends on the path:

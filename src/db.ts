@@ -51,6 +51,11 @@ export async function migrate() {
     alter table sites
       add column if not exists last_health_error text;
 
+    -- Set while an operator has deliberately stopped the site, so it is not
+    -- reported as broken and a git push does not start it again.
+    alter table sites
+      add column if not exists stopped_at timestamptz;
+
     alter table sites
       add constraint sites_runtime_check
       check (runtime in ('php', 'node', 'python', 'static', 'html'));
@@ -123,6 +128,28 @@ export async function migrate() {
 
     create index if not exists activity_log_at_idx on activity_log (at desc);
     create index if not exists activity_log_category_idx on activity_log (category, at desc);
+
+    -- Monitoring: pg_stat_database counters as of the last sample, and the
+    -- per-hour deltas between samples (see startDbActivitySampler).
+    create table if not exists db_stat_last (
+      datname text primary key,
+      sampled_at timestamptz not null,
+      stats_reset timestamptz,
+      queries bigint not null,
+      rollbacks bigint not null,
+      rows_read bigint not null,
+      rows_written bigint not null
+    );
+
+    create table if not exists db_activity_hourly (
+      bucket timestamptz not null,
+      datname text not null,
+      queries bigint not null default 0,
+      rollbacks bigint not null default 0,
+      rows_read bigint not null default 0,
+      rows_written bigint not null default 0,
+      primary key (bucket, datname)
+    );
   `);
 
   // Seed the provider→domain assignments once, only when the table is empty so

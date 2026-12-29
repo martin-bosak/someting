@@ -1,5 +1,27 @@
 # Private Repository Deploys
 
+## Global GitHub Token (default)
+
+Set one token in the admin UI. It takes effect on the next deploy, without a
+restart:
+
+```text
+Config -> Global GitHub Token
+```
+
+It is stored on the host in `/srv/hosting/secrets/github-token`, readable only
+by root, and is never shown again after saving.
+
+Every site without deploy credentials of its own uses it to clone. It is only
+sent to `https://github.com/...` repositories; SSH URLs and other hosts need
+their own credentials. The token needs read access to the contents of all those
+repositories.
+
+A site that already has its own token or key keeps using it. To switch it over,
+open `Deploy Auth` and choose `Use global token`.
+
+## Per-Site Credentials
+
 Each site can have its own deploy credentials configured in the admin UI:
 
 ```text
@@ -43,8 +65,8 @@ Paste the private key in the admin form and add the corresponding public key as 
 
 ## Clearing Credentials
 
-Use `Clear credentials` when:
+`Clear credentials` removes the site's own credentials and also opts it out of
+the global token. Use it when:
 
 - the repo becomes public,
-- a token/key is rotated,
 - the site is deployed by upload instead of Git.
