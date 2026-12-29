@@ -53,6 +53,10 @@ export const mailNoteSchema = z.object({
 });
 
 export const deployAuthSchema = z.discriminatedUnion("mode", [
+  // The platform-wide GitHub token from the Config page; also the default for a site with no deploy.env.
+  z.object({
+    mode: z.literal("global"),
+  }),
   z.object({
     mode: z.literal("none"),
   }),

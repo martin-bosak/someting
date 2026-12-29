@@ -61,6 +61,7 @@ RELEASE_ID="$(date +%Y%m%d%H%M%S)"
 RELEASE_DIR="${SITE_DIR}/releases/${RELEASE_ID}"
 mkdir -p "${RELEASE_DIR}"
 tar -xzf "${ARCHIVE}" -C "${RELEASE_DIR}"
+PREVIOUS_CURRENT="$(readlink "${SITE_DIR}/current" || true)"
 ln -sfn "${RELEASE_DIR}" "${SITE_DIR}/current"
 
 bash "$(dirname "$0")/ensure-site-network.sh" "${SLUG}"
@@ -70,7 +71,8 @@ bash "$(dirname "$0")/ensure-site-network.sh" "${SLUG}"
   docker compose --env-file "${SITE_DIR}/site.env" -p "site-${SLUG}" up -d --build --remove-orphans
 )
 
-find "${SITE_DIR}/releases" -mindepth 1 -maxdepth 1 -type d | sort -r | sed -n '6,$p' | xargs -r rm -rf
+bash "$(dirname "$0")/prune-releases.sh" "${SITE_DIR}/releases" "${RELEASE_ID}" "${PREVIOUS_CURRENT}" \
+  || echo "Warning: could not prune old releases of ${SLUG}" >&2
 
 if [[ -f "${PLATFORM_DIR}/.env" ]]; then
   set -a

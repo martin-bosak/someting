@@ -1,11 +1,12 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, readdir, readFile, readlink, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, readlink, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import pg from "pg";
 import { recordActivity, listActivity } from "./activityLog.js";
 import { sendAlert } from "./alerts.js";
 import { config } from "./config.js";
 import { pool } from "./db.js";
+import { readGlobalGithubToken } from "./githubToken.js";
 import { runCommand } from "./shell.js";
 import {
   deployAuthSchema,
@@ -30,6 +31,33 @@ export type SiteRow = {
   last_health_status: string | null;
   last_health_checked_at: Date | null;
   last_health_error: string | null;
+  /** When an operator stopped the site on purpose; null while it should run. */
+  stopped_at: Date | null;
+};
+
+export type SiteState = "running" | "deploying" | "stopped" | "unhealthy" | "restarting" | "down" | "new" | "unknown";
+
+export type LastDeployment = {
+  id: string;
+  status: string;
+  started_at: Date;
+  commit_sha: string | null;
+  trigger: string | null;
+};
+
+export type SiteOverviewRow = SiteRow & { state: SiteState; last_deployment: LastDeployment | null };
+
+export type DeploymentSummary = {
+  id: string;
+  site_id: string;
+  slug: string;
+  status: string;
+  started_at: Date;
+  finished_at: Date | null;
+  commit_sha: string | null;
+  release_id: string | null;
+  trigger: string | null;
+  health_status: string | null;
 };
 
 export type DeployTrigger = "manual" | "github_webhook" | "rollback";
@@ -146,6 +174,84 @@ export async function listPlatformState() {
     deployments: deployments.rows,
     mailNotes: mailNotes.rows,
   };
+}
+
+/** Recent deployments without their (large) build output. */
+export async function listRecentDeployments(options: { limit?: number; failedOnly?: boolean } = {}) {
+  const result = await pool.query<DeploymentSummary>(
+    `select d.id, d.site_id, s.slug, d.status, d.started_at, d.finished_at, d.commit_sha, d.release_id, d.trigger, d.health_status
+     from deployments d
+     join sites s on s.id = d.site_id
+     ${options.failedOnly ? "where d.status in ('failed', 'rollback_unhealthy', 'rolled_back')" : ""}
+     order by d.started_at desc
+     limit $1`,
+    [options.limit ?? 150],
+  );
+  return result.rows;
+}
+
+/** State of every site container by slug, or null when Docker cannot be asked. */
+async function listContainerStates(): Promise<Map<string, string> | null> {
+  const result = await runCommand(
+    "docker",
+    ["ps", "-a", "--filter", "name=^/?site-", "--format", "{{.Names}}|{{.State}}"],
+    20_000,
+  );
+  if (result.code !== 0) {
+    return null;
+  }
+  const states = new Map<string, string>();
+  for (const line of result.output.split("\n")) {
+    const [name, state] = line.trim().split("|");
+    if (name?.startsWith("site-") && state) {
+      states.set(name.slice("site-".length), state);
+    }
+  }
+  return states;
+}
+
+function resolveSiteState(site: SiteRow, containers: Map<string, string> | null, deploying: boolean): SiteState {
+  if (deploying) {
+    return "deploying";
+  }
+  if (!containers) {
+    return "unknown";
+  }
+  const container = containers.get(site.slug);
+  if (container === "running") {
+    return site.last_health_status === "unhealthy" ? "unhealthy" : "running";
+  }
+  if (site.stopped_at) {
+    return "stopped";
+  }
+  if (container === "restarting") {
+    return "restarting";
+  }
+  return container === undefined && site.status === "created" ? "new" : "down";
+}
+
+/** Every site with its live state and latest deployment, by slug. */
+export async function listSiteOverview(onlySlug?: string): Promise<SiteOverviewRow[]> {
+  const [sites, containers] = await Promise.all([
+    pool.query<SiteRow & { last_deployment: (Omit<LastDeployment, "started_at"> & { started_at: string }) | null; deploying: boolean }>(
+      `select s.*,
+              (select json_build_object('id', d.id::text, 'status', d.status, 'started_at', d.started_at, 'commit_sha', d.commit_sha, 'trigger', d.trigger)
+               from deployments d where d.site_id = s.id order by d.started_at desc limit 1) as last_deployment,
+              exists (select 1 from deployments d
+                      where d.site_id = s.id and d.status = 'running'
+                        and d.started_at > now() - make_interval(secs => $1)) as deploying
+       from sites s
+       where $2::text is null or s.slug = $2
+       order by s.slug`,
+      [DEPLOY_TIMEOUT_MS / 1000 + 300, onlySlug ?? null],
+    ),
+    listContainerStates(),
+  ]);
+  return sites.rows.map(({ deploying, last_deployment, ...site }) => ({
+    ...site,
+    state: resolveSiteState(site, containers, deploying),
+    last_deployment: last_deployment ? { ...last_deployment, started_at: new Date(last_deployment.started_at) } : null,
+  }));
 }
 
 export async function createSite(body: unknown) {
@@ -723,17 +829,21 @@ export async function deploySiteBySlug(slug: string, options: DeployOptions = {}
   await syncSiteEnv(site);
   // Before the deployment row exists, so a failure here is reported, not left "running".
   await ensureSiteNetworks([site.slug]);
+  const globalToken = await readGlobalGithubToken();
   const deployment = await pool.query<{ id: string }>(
     "insert into deployments (site_id, status, trigger) values ($1, 'running', $2) returning id",
     [site.id, trigger],
   );
   const deploymentId = deployment.rows[0].id;
+  await markSiteStarted(site.id);
 
   // Next.js builds on a small VPS routinely take 10+ minutes. A timeout here
   // kills only the bash wrapper, not docker compose, so the new container still
   // goes live while the deploy is recorded as failed and the health check and
   // rollback are skipped. Give real builds enough room.
-  const result = await runCommand("bash", [config.DEPLOY_SCRIPT, site.slug], DEPLOY_TIMEOUT_MS);
+  const result = await runCommand("bash", [config.DEPLOY_SCRIPT, site.slug], DEPLOY_TIMEOUT_MS, {
+    env: { GITHUB_ACCESS_TOKEN: globalToken ?? "" },
+  });
   const markers = parseDeployMarkers(result.output);
   const commitSha = options.expectedCommitSha ?? markers.commitSha ?? null;
   const releaseId = markers.releaseId ?? null;
@@ -810,7 +920,7 @@ export async function deploySiteBySlug(slug: string, options: DeployOptions = {}
 
 export async function getDeploymentLogById(id: number) {
   const result = await pool.query(
-    `select d.id, d.status, d.output, d.started_at, d.finished_at, d.commit_sha, d.release_id, d.trigger, d.health_status, s.slug
+    `select d.id, d.site_id, d.status, d.output, d.started_at, d.finished_at, d.commit_sha, d.release_id, d.trigger, d.health_status, s.slug
      from deployments d
      join sites s on s.id = d.site_id
      where d.id = $1`,
@@ -823,6 +933,7 @@ export async function getDeploymentLogById(id: number) {
 
   return result.rows[0] as {
     id: string;
+    site_id: string;
     slug: string;
     status: string;
     output: string;
@@ -944,6 +1055,74 @@ export async function getSiteLogsBySlug(slug: string, tail = 250) {
   return result.output || "No logs returned.";
 }
 
+/** Forget a deliberate stop: the site is being brought up again. */
+async function markSiteStarted(siteId: string | number) {
+  await pool.query(
+    `update sites
+     set stopped_at = null,
+         last_health_status = nullif(last_health_status, 'stopped'),
+         updated_at = now()
+     where id = $1 and stopped_at is not null`,
+    [siteId],
+  );
+}
+
+/**
+ * Take a site offline without touching its image, files or database. Docker
+ * keeps it down across daemon restarts and reboots (restart: unless-stopped).
+ */
+export async function stopSiteBySlug(slug: string) {
+  const site = await getSiteBySlug(slug);
+  const deploying = await pool.query(
+    "select 1 from deployments where site_id = $1 and status = 'running' and started_at > now() - make_interval(secs => $2) limit 1",
+    [site.id, DEPLOY_TIMEOUT_MS / 1000 + 300],
+  );
+  if (deploying.rows.length > 0) {
+    throw Object.assign(new Error(`${slug} is being deployed right now. Wait for the deploy to finish, then stop it.`), { statusCode: 409 });
+  }
+
+  const result = await runCommand("docker", ["stop", `site-${slug}`], 60_000);
+  if (result.code !== 0) {
+    await recordActivity({ category: "site", action: "Stop site", target: slug, status: "error", detail: result.output });
+    throw new Error(result.output || `docker stop site-${slug} failed`);
+  }
+  await pool.query(
+    `update sites
+     set stopped_at = now(), last_health_status = 'stopped', last_health_error = null,
+         last_health_checked_at = now(), updated_at = now()
+     where id = $1`,
+    [site.id],
+  );
+  await recordActivity({ category: "site", action: "Stop site", target: slug });
+  return { slug, state: "stopped" as const, output: result.output };
+}
+
+/** Start a stopped site on its current release; creates the container if it is gone. */
+export async function startSiteBySlug(slug: string) {
+  const site = await getSiteBySlug(slug);
+  await ensureSiteNetworks([site.slug]);
+  const result = await runCommand("docker", ["start", `site-${slug}`], 60_000);
+  if (result.code !== 0 && /no such container/i.test(result.output)) {
+    return recreateSiteBySlug(slug);
+  }
+  if (result.code !== 0) {
+    await recordActivity({ category: "site", action: "Start site", target: slug, status: "error", detail: result.output });
+    throw new Error(result.output || `docker start site-${slug} failed`);
+  }
+  await markSiteStarted(site.id);
+
+  const health = await checkSiteHealth(site.slug, site.healthcheck_path ?? "/");
+  await updateSiteHealth(site.id, health);
+  await recordActivity({
+    category: "site",
+    action: "Start site",
+    target: slug,
+    status: health.ok ? "ok" : "error",
+    detail: health.ok ? "healthy" : `unhealthy: ${formatHealthError(health)}`,
+  });
+  return { site, output: result.output, health };
+}
+
 export async function restartSiteBySlug(slug: string) {
   const site = await getSiteBySlug(slug);
   const result = await runCommand("docker", ["restart", `site-${slug}`], 60_000);
@@ -957,6 +1136,7 @@ export async function restartSiteBySlug(slug: string) {
     });
     throw new Error(result.output || `docker restart site-${slug} failed`);
   }
+  await markSiteStarted(site.id);
   await recordActivity({ category: "site", action: "Restart site", target: slug });
   return { site, output: result.output };
 }
@@ -1048,6 +1228,7 @@ export async function readDeployAuthBySlug(slug: string) {
   const site = await getSiteBySlug(slug);
   const deployEnv = join(config.HOSTING_ROOT, "sites", site.slug, "deploy.env");
   const contents = await readFile(deployEnv, "utf8").catch(() => "");
+  const globalTokenConfigured = Boolean(await readGlobalGithubToken());
 
   if (contents.includes("GIT_AUTH_MODE=https-token")) {
     const tokenB64 = readEnvValue(contents, "GIT_TOKEN_B64");
@@ -1055,6 +1236,7 @@ export async function readDeployAuthBySlug(slug: string) {
       mode: "https-token",
       username: readEnvValue(contents, "GIT_USERNAME") || "x-access-token",
       hasSecret: contents.includes("GIT_TOKEN_B64="),
+      globalTokenConfigured,
       token: tokenB64 ? Buffer.from(tokenB64, "base64").toString("utf8") : "",
     };
   }
@@ -1064,13 +1246,21 @@ export async function readDeployAuthBySlug(slug: string) {
     return {
       mode: "ssh-key",
       hasSecret: true,
+      globalTokenConfigured,
       privateKey: keyPath ? await readFile(keyPath, "utf8").catch(() => "") : "",
     };
   }
 
+  if (contents.includes("GIT_AUTH_MODE=none")) {
+    return { mode: "none", hasSecret: false, globalTokenConfigured };
+  }
+
+  // No credentials of its own: deploy-site.sh falls back to the global token,
+  // but only for https://github.com repos. The token itself is never returned.
   return {
-    mode: "none",
-    hasSecret: false,
+    mode: "global",
+    hasSecret: globalTokenConfigured && /^https:\/\/github\.com\//i.test(site.repo_url),
+    globalTokenConfigured,
   };
 }
 
@@ -1081,13 +1271,20 @@ export async function writeDeployAuthBySlug(slug: string, body: unknown) {
   const deployEnv = join(siteDir, "deploy.env");
   const deployKey = join(siteDir, "deploy_key");
 
-  if (input.mode === "none") {
+  if (input.mode === "global") {
     await rm(deployEnv, { force: true });
     await rm(deployKey, { force: true });
     return { site, mode: input.mode };
   }
 
   await mkdir(siteDir, { recursive: true });
+
+  if (input.mode === "none") {
+    // Written out, because a missing deploy.env means "use the global token".
+    await rm(deployKey, { force: true });
+    await writeFile(deployEnv, "GIT_AUTH_MODE=none\n", { mode: 0o600 });
+    return { site, mode: input.mode };
+  }
 
   if (input.mode === "https-token") {
     const token = Buffer.from(input.token, "utf8").toString("base64");
@@ -1679,6 +1876,7 @@ async function updateSiteHealth(siteId: string | number, health: HealthCheckResu
      set last_health_status = $1,
          last_health_checked_at = now(),
          last_health_error = $2,
+         stopped_at = null,
          updated_at = now()
      where id = $3`,
     [health.ok ? "healthy" : "unhealthy", health.ok ? null : formatHealthError(health), siteId],
@@ -1849,6 +2047,35 @@ export async function getBackupStatus(): Promise<BackupStatus> {
   return { backupDir, files, latestPostgres, backupLogTail, stale };
 }
 
+/** At most one alert an hour, however often the status is looked at. */
+export async function alertIfBackupStale(backup: BackupStatus) {
+  if (!backup.stale) {
+    return;
+  }
+  await sendAlert(
+    {
+      level: "warning",
+      title: "Backup may be stale",
+      message: backup.latestPostgres
+        ? `Latest Postgres backup is older than 36 hours (${backup.latestPostgres.name})`
+        : "No Postgres backup files found on the VPS",
+      target: "postgres",
+    },
+    "backup-stale",
+  );
+}
+
+/** Used share of the disk that holds the sites, as df reports it. */
+export async function getHostingDiskUsage() {
+  const info = await statfs(config.HOSTING_ROOT).catch(() => null);
+  if (!info) {
+    return null;
+  }
+  const used = info.blocks - info.bfree;
+  const usable = used + info.bavail;
+  return usable > 0 ? { percent: Math.ceil((used / usable) * 100), freeBytes: info.bavail * info.bsize } : null;
+}
+
 export async function getSiteRuntimeStats(): Promise<SiteRuntimeStat[]> {
   const sites = await pool.query<SiteRow>("select slug from sites order by slug");
 
@@ -1926,19 +2153,7 @@ export async function getObservabilitySummary(): Promise<ObservabilitySummary> {
     }),
   );
 
-  if (backup.stale) {
-    await sendAlert(
-      {
-        level: "warning",
-        title: "Backup may be stale",
-        message: backup.latestPostgres
-          ? `Latest Postgres backup is older than 36 hours (${backup.latestPostgres.name})`
-          : "No Postgres backup files found on the VPS",
-        target: "postgres",
-      },
-      "backup-stale",
-    );
-  }
+  await alertIfBackupStale(backup);
 
   return {
     sites,

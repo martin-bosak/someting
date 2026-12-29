@@ -22,6 +22,8 @@ Lifecycle
   deploy <slug>                           Pull repo, build, restart
   recreate <slug>                         Recreate container without rebuilding image (picks up .env)
   restart <slug>                          Restart container (does not pick up .env changes)
+  stop <slug>                             Take the site offline until it is started
+  start <slug>                            Start a stopped site
   exec <slug> -- <cmd...>                 Run a one-shot shell command inside the site container
   env:set <slug> --file PATH              Replace site .env from a local file
 
@@ -32,7 +34,8 @@ Routing
 
 Deploy credentials (private repos)
   auth <slug>                                          Show configured deploy auth (secrets included)
-  auth:clear <slug>                                    Remove deploy credentials
+  auth:global <slug>                                   Use the global GitHub token (default)
+  auth:clear <slug>                                    Remove deploy credentials, use none at all
   auth:token <slug> --token T [--username U]           Set HTTPS token auth
   auth:ssh <slug> --key-file PATH                      Set SSH private-key auth
 
@@ -227,6 +230,16 @@ async function dispatch(
       return callTool(client, "restart_site", { slug }, asJson);
     }
 
+    case "stop": {
+      const slug = rest[0] ?? throwUsage("stop <slug>");
+      return callTool(client, "stop_site", { slug }, asJson);
+    }
+
+    case "start": {
+      const slug = rest[0] ?? throwUsage("start <slug>");
+      return callTool(client, "start_site", { slug }, asJson);
+    }
+
     case "exec": {
       const slug = rest[0] ?? throwUsage("exec <slug> -- <command...>");
       const command = rest.slice(1).join(" ").trim();
@@ -291,6 +304,11 @@ async function dispatch(
     case "auth": {
       const slug = rest[0] ?? throwUsage("auth <slug>");
       return callTool(client, "read_deploy_auth", { slug }, asJson);
+    }
+
+    case "auth:global": {
+      const slug = rest[0] ?? throwUsage("auth:global <slug>");
+      return callTool(client, "write_deploy_auth", { slug, mode: "global" }, asJson);
     }
 
     case "auth:clear": {

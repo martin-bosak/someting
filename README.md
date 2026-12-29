@@ -148,10 +148,11 @@ See [docs/github-webhooks.md](docs/github-webhooks.md).
 - **Health checks:** after deploy/recreate/rollback, Someting probes `http://site-<slug>:8080<healthcheck_path>` from the control plane.
 - **Backups:** `/admin/backups` shows on-server Postgres dumps and backup log output (read-only).
 - **Databases:** `/admin/databases` browses non-system Postgres databases, schemas, tables, and row previews (read-only).
-- **Observability:** `/admin/observability` aggregates unhealthy sites, failed deploys, container usage, traffic, and database size/table/row charts.
+- **Sites overview:** `/admin` lists every site with its state, CPU, memory, traffic and last deploy. Database sizes are on `/admin/databases`, failed deploys on `/admin/deployments?show=failed`.
+- **Start and stop:** use the buttons on `/admin`, `npm run cli -- stop <slug>` / `start <slug>`, or the MCP tools `stop_site` / `start_site`. A stopped site stays off after a reboot, and GitHub pushes don't deploy it. A manual deploy, restart or recreate starts it again.
 - **Monitoring:** `/admin/monitoring` is a live dashboard for host CPU/RAM/disk, unique visitors per site, and hits over time.
 - **Alerts:** set optional `ALERT_WEBHOOK_URL` to receive JSON notifications for deploy/health/backup issues.
 
 ## Private Repositories
 
-For private GitHub repos, open a site in the admin UI and choose `Deploy Auth`. You can configure either an HTTPS token or an SSH deploy key per site. See `docs/private-repos.md`.
+For private GitHub repos, open a site in the admin UI and choose `Deploy Auth`. Set a global GitHub token on the `Config` page as the default for all GitHub sites, or configure an HTTPS token or an SSH deploy key per site. See `docs/private-repos.md`.
