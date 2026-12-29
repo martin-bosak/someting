@@ -64,6 +64,11 @@ tar -xzf "$ARCH" -C "$RD"
 rm -f "$ARCH"
 cd "$RD"
 if [ ! -f compose.yaml ]; then echo >&2 "compose.yaml missing in $PWD"; exit 1; fi
+# Host cron jobs (backups) run the copies in $HOSTING_ROOT/bin made by
+# bootstrap-vps.sh; refresh them so script fixes reach the host too.
+HR="$(grep -E '^HOSTING_ROOT_HOST=' .env 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '"')"
+HR="${HR:-/srv/hosting}"
+if [ -d "$HR/bin" ]; then install -m 0755 scripts/*.sh "$HR/bin/"; echo "Updated host scripts in $HR/bin"; fi
 docker compose up -d --build
 echo "Sync deploy finished."
 '@

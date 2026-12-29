@@ -65,7 +65,18 @@ if [[ "${REPO_URL}" == upload://* ]]; then
 else
   RELEASE_ID="$(date +%Y%m%d%H%M%S)"
   RELEASE_DIR="${SITE_DIR}/releases/${RELEASE_ID}"
-  if [[ "${GIT_AUTH_MODE:-none}" == "https-token" ]]; then
+  # A site without its own credentials uses the platform-wide GitHub token. It is
+  # only ever sent to github.com, whatever host a site's repo URL points to.
+  if [[ "${GIT_AUTH_MODE:-global}" == "global" ]]; then
+    GIT_AUTH_MODE="none"
+    if [[ -n "${GITHUB_ACCESS_TOKEN:-}" && "${REPO_URL,,}" == https://github.com/* ]]; then
+      echo "Using the global GitHub token."
+      GIT_AUTH_MODE="https-token"
+      GIT_USERNAME="x-access-token"
+      GIT_TOKEN_B64="$(printf '%s' "${GITHUB_ACCESS_TOKEN}" | base64 | tr -d '\n')"
+    fi
+  fi
+  if [[ "${GIT_AUTH_MODE}" == "https-token" ]]; then
     ASKPASS_SCRIPT="$(mktemp)"
     GIT_TOKEN="$(printf '%s' "${GIT_TOKEN_B64:?GIT_TOKEN_B64 is required}" | base64 -d)"
     export GIT_USERNAME="${GIT_USERNAME:-x-access-token}" GIT_TOKEN
@@ -80,12 +91,15 @@ EOF_ASKPASS
     chmod 700 "${ASKPASS_SCRIPT}"
     GIT_ASKPASS="${ASKPASS_SCRIPT}" GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch "${BRANCH}" "${REPO_URL}" "${RELEASE_DIR}"
     rm -f "${ASKPASS_SCRIPT}"
-  elif [[ "${GIT_AUTH_MODE:-none}" == "ssh-key" ]]; then
+    unset GIT_TOKEN GIT_TOKEN_B64
+  elif [[ "${GIT_AUTH_MODE}" == "ssh-key" ]]; then
     GIT_SSH_COMMAND="ssh -i ${GIT_SSH_KEY_PATH:?GIT_SSH_KEY_PATH is required} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
       git clone --depth 1 --branch "${BRANCH}" "${REPO_URL}" "${RELEASE_DIR}"
   else
     GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch "${BRANCH}" "${REPO_URL}" "${RELEASE_DIR}"
   fi
+  # The site's own build must not see the platform-wide token.
+  unset GITHUB_ACCESS_TOKEN
   if [[ -n "${REPO_SUBDIR:-}" ]]; then
     SUBDIR_PATH="${RELEASE_DIR}/${REPO_SUBDIR}"
     if [[ ! -d "${SUBDIR_PATH}" ]]; then
@@ -110,6 +124,8 @@ if [[ ! -f "${SITE_DIR}/Dockerfile" || ! -f "${SITE_DIR}/compose.yaml" ]]; then
   cp "${HOSTING_ROOT}/templates/${RUNTIME}/compose.yaml" "${SITE_DIR}/compose.yaml"
 fi
 
+bash "$(dirname "$0")/ensure-site-network.sh" "${SLUG}"
+
 if ! (
   cd "${SITE_DIR}"
   docker compose --env-file "${SITE_ENV}" -p "site-${SLUG}" up -d --build --remove-orphans
@@ -120,7 +136,8 @@ if ! (
 fi
 
 if [[ -n "${RELEASE_ID}" ]]; then
-  find "${SITE_DIR}/releases" -mindepth 1 -maxdepth 1 -type d | sort -r | sed -n '6,$p' | xargs -r rm -rf
+  bash "$(dirname "$0")/prune-releases.sh" "${SITE_DIR}/releases" "${RELEASE_ID}" "${PREVIOUS_CURRENT}" \
+    || echo "Warning: could not prune old releases of ${SLUG}" >&2
 fi
 
 echo "[$(date -Iseconds)] Deploy complete for ${SLUG}"

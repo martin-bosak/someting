@@ -2,7 +2,7 @@ import { z } from "zod";
 
 // Compose passes unset optional vars as "" (`${FOO:-}`). Zod's `.optional()`
 // only accepts undefined, so blank strings must be treated as missing.
-const blankToUndefined = (schema: z.ZodTypeAny) =>
+const blankToUndefined = <T extends z.ZodType>(schema: T) =>
   z.preprocess((value) => (value === "" ? undefined : value), schema);
 
 const optionalNonEmpty = (schema: z.ZodString) => blankToUndefined(schema.optional());
@@ -38,6 +38,9 @@ const envSchema = z.object({
   GITHUB_WEBHOOK_SECRET: optionalNonEmpty(z.string().min(16)),
   ALERT_WEBHOOK_URL: optionalNonEmpty(z.string().url()),
   BACKUP_DIR: z.string().min(1).default("/srv/hosting/backups"),
+  // Containers attached to every site's own network (see ensureSiteNetworks).
+  CADDY_CONTAINER: z.string().min(1).default("hosting-caddy"),
+  POSTGRES_CONTAINER: z.string().min(1).default("someting-postgres-1"),
   MANAGEMENT_HOST: z.string().min(1).default("localhost"),
   // IANA zone the Monitoring page uses to cut database activity into calendar days.
   MONITORING_TIMEZONE: blankToUndefined(

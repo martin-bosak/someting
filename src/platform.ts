@@ -1,11 +1,12 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, readdir, readFile, readlink, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, readlink, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import pg from "pg";
 import { recordActivity, listActivity } from "./activityLog.js";
 import { sendAlert } from "./alerts.js";
 import { config } from "./config.js";
 import { pool } from "./db.js";
+import { readGlobalGithubToken } from "./githubToken.js";
 import { runCommand } from "./shell.js";
 import {
   deployAuthSchema,
@@ -30,6 +31,33 @@ export type SiteRow = {
   last_health_status: string | null;
   last_health_checked_at: Date | null;
   last_health_error: string | null;
+  /** When an operator stopped the site on purpose; null while it should run. */
+  stopped_at: Date | null;
+};
+
+export type SiteState = "running" | "deploying" | "stopped" | "unhealthy" | "restarting" | "down" | "new" | "unknown";
+
+export type LastDeployment = {
+  id: string;
+  status: string;
+  started_at: Date;
+  commit_sha: string | null;
+  trigger: string | null;
+};
+
+export type SiteOverviewRow = SiteRow & { state: SiteState; last_deployment: LastDeployment | null };
+
+export type DeploymentSummary = {
+  id: string;
+  site_id: string;
+  slug: string;
+  status: string;
+  started_at: Date;
+  finished_at: Date | null;
+  commit_sha: string | null;
+  release_id: string | null;
+  trigger: string | null;
+  health_status: string | null;
 };
 
 export type DeployTrigger = "manual" | "github_webhook" | "rollback";
@@ -148,6 +176,84 @@ export async function listPlatformState() {
   };
 }
 
+/** Recent deployments without their (large) build output. */
+export async function listRecentDeployments(options: { limit?: number; failedOnly?: boolean } = {}) {
+  const result = await pool.query<DeploymentSummary>(
+    `select d.id, d.site_id, s.slug, d.status, d.started_at, d.finished_at, d.commit_sha, d.release_id, d.trigger, d.health_status
+     from deployments d
+     join sites s on s.id = d.site_id
+     ${options.failedOnly ? "where d.status in ('failed', 'rollback_unhealthy', 'rolled_back')" : ""}
+     order by d.started_at desc
+     limit $1`,
+    [options.limit ?? 150],
+  );
+  return result.rows;
+}
+
+/** State of every site container by slug, or null when Docker cannot be asked. */
+async function listContainerStates(): Promise<Map<string, string> | null> {
+  const result = await runCommand(
+    "docker",
+    ["ps", "-a", "--filter", "name=^/?site-", "--format", "{{.Names}}|{{.State}}"],
+    20_000,
+  );
+  if (result.code !== 0) {
+    return null;
+  }
+  const states = new Map<string, string>();
+  for (const line of result.output.split("\n")) {
+    const [name, state] = line.trim().split("|");
+    if (name?.startsWith("site-") && state) {
+      states.set(name.slice("site-".length), state);
+    }
+  }
+  return states;
+}
+
+function resolveSiteState(site: SiteRow, containers: Map<string, string> | null, deploying: boolean): SiteState {
+  if (deploying) {
+    return "deploying";
+  }
+  if (!containers) {
+    return "unknown";
+  }
+  const container = containers.get(site.slug);
+  if (container === "running") {
+    return site.last_health_status === "unhealthy" ? "unhealthy" : "running";
+  }
+  if (site.stopped_at) {
+    return "stopped";
+  }
+  if (container === "restarting") {
+    return "restarting";
+  }
+  return container === undefined && site.status === "created" ? "new" : "down";
+}
+
+/** Every site with its live state and latest deployment, by slug. */
+export async function listSiteOverview(onlySlug?: string): Promise<SiteOverviewRow[]> {
+  const [sites, containers] = await Promise.all([
+    pool.query<SiteRow & { last_deployment: (Omit<LastDeployment, "started_at"> & { started_at: string }) | null; deploying: boolean }>(
+      `select s.*,
+              (select json_build_object('id', d.id::text, 'status', d.status, 'started_at', d.started_at, 'commit_sha', d.commit_sha, 'trigger', d.trigger)
+               from deployments d where d.site_id = s.id order by d.started_at desc limit 1) as last_deployment,
+              exists (select 1 from deployments d
+                      where d.site_id = s.id and d.status = 'running'
+                        and d.started_at > now() - make_interval(secs => $1)) as deploying
+       from sites s
+       where $2::text is null or s.slug = $2
+       order by s.slug`,
+      [DEPLOY_TIMEOUT_MS / 1000 + 300, onlySlug ?? null],
+    ),
+    listContainerStates(),
+  ]);
+  return sites.rows.map(({ deploying, last_deployment, ...site }) => ({
+    ...site,
+    state: resolveSiteState(site, containers, deploying),
+    last_deployment: last_deployment ? { ...last_deployment, started_at: new Date(last_deployment.started_at) } : null,
+  }));
+}
+
 export async function createSite(body: unknown) {
   const input = siteInputSchema.parse(body);
   const provision = await runCommand("bash", [
@@ -237,6 +343,8 @@ export async function updateSiteMetadata(siteId: number, body: unknown) {
 // the new template — this call alone does not restart anything.
 const RUNTIME_VALUES = new Set(["php", "node", "python", "static", "html"]);
 
+const DEPLOY_TIMEOUT_MS = 30 * 60 * 1000;
+
 export async function changeSiteRuntime(slug: string, runtime: string) {
   if (!RUNTIME_VALUES.has(runtime)) {
     throw new Error(`Unknown runtime: ${runtime}`);
@@ -308,6 +416,13 @@ export async function deleteSiteBySlug(slug: string) {
     const rm = await runCommand("docker", ["rm", "-f", `site-${slug}`], 60_000);
     steps.push({ step: "docker rm -f", ok: rm.code === 0, output: rm.output });
   }
+
+  const networkRm = await removeSiteNetwork(slug);
+  steps.push({
+    step: "remove site network",
+    ok: networkRm.code === 0 || /not found/i.test(networkRm.output),
+    output: networkRm.output,
+  });
 
   const caddyHost = join(config.HOSTING_ROOT, "caddy", "sites", `${slug}.caddy`);
   const caddyPath = join(config.HOSTING_ROOT, "caddy", "paths", `${slug}.caddy`);
@@ -420,6 +535,14 @@ export async function provisionDatabase(body: unknown) {
         [name, name],
       );
       await client.query(dbSql.rows[0].sql);
+      // Postgres grants CONNECT/TEMP on every database to PUBLIC by default,
+      // which lets each site's role log into every other site's database.
+      // The owner keeps its implicit rights.
+      const revokeSql = await client.query<{ sql: string }>(
+        "select format('revoke connect, temporary on database %I from public', $1::text) as sql",
+        [name],
+      );
+      await client.query(revokeSql.rows[0].sql);
     } catch (err) {
       const cleanupSql = await client.query<{ sql: string }>(
         "select format('drop role if exists %I', $1::text) as sql",
@@ -704,13 +827,23 @@ export async function deploySiteBySlug(slug: string, options: DeployOptions = {}
   const site = await getSiteBySlug(slug);
   const trigger = options.trigger ?? "manual";
   await syncSiteEnv(site);
+  // Before the deployment row exists, so a failure here is reported, not left "running".
+  await ensureSiteNetworks([site.slug]);
+  const globalToken = await readGlobalGithubToken();
   const deployment = await pool.query<{ id: string }>(
     "insert into deployments (site_id, status, trigger) values ($1, 'running', $2) returning id",
     [site.id, trigger],
   );
   const deploymentId = deployment.rows[0].id;
+  await markSiteStarted(site.id);
 
-  const result = await runCommand("bash", [config.DEPLOY_SCRIPT, site.slug]);
+  // Next.js builds on a small VPS routinely take 10+ minutes. A timeout here
+  // kills only the bash wrapper, not docker compose, so the new container still
+  // goes live while the deploy is recorded as failed and the health check and
+  // rollback are skipped. Give real builds enough room.
+  const result = await runCommand("bash", [config.DEPLOY_SCRIPT, site.slug], DEPLOY_TIMEOUT_MS, {
+    env: { GITHUB_ACCESS_TOKEN: globalToken ?? "" },
+  });
   const markers = parseDeployMarkers(result.output);
   const commitSha = options.expectedCommitSha ?? markers.commitSha ?? null;
   const releaseId = markers.releaseId ?? null;
@@ -787,7 +920,7 @@ export async function deploySiteBySlug(slug: string, options: DeployOptions = {}
 
 export async function getDeploymentLogById(id: number) {
   const result = await pool.query(
-    `select d.id, d.status, d.output, d.started_at, d.finished_at, d.commit_sha, d.release_id, d.trigger, d.health_status, s.slug
+    `select d.id, d.site_id, d.status, d.output, d.started_at, d.finished_at, d.commit_sha, d.release_id, d.trigger, d.health_status, s.slug
      from deployments d
      join sites s on s.id = d.site_id
      where d.id = $1`,
@@ -800,6 +933,7 @@ export async function getDeploymentLogById(id: number) {
 
   return result.rows[0] as {
     id: string;
+    site_id: string;
     slug: string;
     status: string;
     output: string;
@@ -921,6 +1055,74 @@ export async function getSiteLogsBySlug(slug: string, tail = 250) {
   return result.output || "No logs returned.";
 }
 
+/** Forget a deliberate stop: the site is being brought up again. */
+async function markSiteStarted(siteId: string | number) {
+  await pool.query(
+    `update sites
+     set stopped_at = null,
+         last_health_status = nullif(last_health_status, 'stopped'),
+         updated_at = now()
+     where id = $1 and stopped_at is not null`,
+    [siteId],
+  );
+}
+
+/**
+ * Take a site offline without touching its image, files or database. Docker
+ * keeps it down across daemon restarts and reboots (restart: unless-stopped).
+ */
+export async function stopSiteBySlug(slug: string) {
+  const site = await getSiteBySlug(slug);
+  const deploying = await pool.query(
+    "select 1 from deployments where site_id = $1 and status = 'running' and started_at > now() - make_interval(secs => $2) limit 1",
+    [site.id, DEPLOY_TIMEOUT_MS / 1000 + 300],
+  );
+  if (deploying.rows.length > 0) {
+    throw Object.assign(new Error(`${slug} is being deployed right now. Wait for the deploy to finish, then stop it.`), { statusCode: 409 });
+  }
+
+  const result = await runCommand("docker", ["stop", `site-${slug}`], 60_000);
+  if (result.code !== 0) {
+    await recordActivity({ category: "site", action: "Stop site", target: slug, status: "error", detail: result.output });
+    throw new Error(result.output || `docker stop site-${slug} failed`);
+  }
+  await pool.query(
+    `update sites
+     set stopped_at = now(), last_health_status = 'stopped', last_health_error = null,
+         last_health_checked_at = now(), updated_at = now()
+     where id = $1`,
+    [site.id],
+  );
+  await recordActivity({ category: "site", action: "Stop site", target: slug });
+  return { slug, state: "stopped" as const, output: result.output };
+}
+
+/** Start a stopped site on its current release; creates the container if it is gone. */
+export async function startSiteBySlug(slug: string) {
+  const site = await getSiteBySlug(slug);
+  await ensureSiteNetworks([site.slug]);
+  const result = await runCommand("docker", ["start", `site-${slug}`], 60_000);
+  if (result.code !== 0 && /no such container/i.test(result.output)) {
+    return recreateSiteBySlug(slug);
+  }
+  if (result.code !== 0) {
+    await recordActivity({ category: "site", action: "Start site", target: slug, status: "error", detail: result.output });
+    throw new Error(result.output || `docker start site-${slug} failed`);
+  }
+  await markSiteStarted(site.id);
+
+  const health = await checkSiteHealth(site.slug, site.healthcheck_path ?? "/");
+  await updateSiteHealth(site.id, health);
+  await recordActivity({
+    category: "site",
+    action: "Start site",
+    target: slug,
+    status: health.ok ? "ok" : "error",
+    detail: health.ok ? "healthy" : `unhealthy: ${formatHealthError(health)}`,
+  });
+  return { site, output: result.output, health };
+}
+
 export async function restartSiteBySlug(slug: string) {
   const site = await getSiteBySlug(slug);
   const result = await runCommand("docker", ["restart", `site-${slug}`], 60_000);
@@ -934,6 +1136,7 @@ export async function restartSiteBySlug(slug: string) {
     });
     throw new Error(result.output || `docker restart site-${slug} failed`);
   }
+  await markSiteStarted(site.id);
   await recordActivity({ category: "site", action: "Restart site", target: slug });
   return { site, output: result.output };
 }
@@ -941,6 +1144,7 @@ export async function restartSiteBySlug(slug: string) {
 export async function recreateSiteBySlug(slug: string) {
   const site = await getSiteBySlug(slug);
   await syncSiteEnv(site);
+  await ensureSiteNetworks([site.slug]);
   const siteDir = join(config.HOSTING_ROOT, "sites", site.slug);
   const result = await runCommand(
     "docker",
@@ -1024,6 +1228,7 @@ export async function readDeployAuthBySlug(slug: string) {
   const site = await getSiteBySlug(slug);
   const deployEnv = join(config.HOSTING_ROOT, "sites", site.slug, "deploy.env");
   const contents = await readFile(deployEnv, "utf8").catch(() => "");
+  const globalTokenConfigured = Boolean(await readGlobalGithubToken());
 
   if (contents.includes("GIT_AUTH_MODE=https-token")) {
     const tokenB64 = readEnvValue(contents, "GIT_TOKEN_B64");
@@ -1031,6 +1236,7 @@ export async function readDeployAuthBySlug(slug: string) {
       mode: "https-token",
       username: readEnvValue(contents, "GIT_USERNAME") || "x-access-token",
       hasSecret: contents.includes("GIT_TOKEN_B64="),
+      globalTokenConfigured,
       token: tokenB64 ? Buffer.from(tokenB64, "base64").toString("utf8") : "",
     };
   }
@@ -1040,13 +1246,21 @@ export async function readDeployAuthBySlug(slug: string) {
     return {
       mode: "ssh-key",
       hasSecret: true,
+      globalTokenConfigured,
       privateKey: keyPath ? await readFile(keyPath, "utf8").catch(() => "") : "",
     };
   }
 
+  if (contents.includes("GIT_AUTH_MODE=none")) {
+    return { mode: "none", hasSecret: false, globalTokenConfigured };
+  }
+
+  // No credentials of its own: deploy-site.sh falls back to the global token,
+  // but only for https://github.com repos. The token itself is never returned.
   return {
-    mode: "none",
-    hasSecret: false,
+    mode: "global",
+    hasSecret: globalTokenConfigured && /^https:\/\/github\.com\//i.test(site.repo_url),
+    globalTokenConfigured,
   };
 }
 
@@ -1057,13 +1271,20 @@ export async function writeDeployAuthBySlug(slug: string, body: unknown) {
   const deployEnv = join(siteDir, "deploy.env");
   const deployKey = join(siteDir, "deploy_key");
 
-  if (input.mode === "none") {
+  if (input.mode === "global") {
     await rm(deployEnv, { force: true });
     await rm(deployKey, { force: true });
     return { site, mode: input.mode };
   }
 
   await mkdir(siteDir, { recursive: true });
+
+  if (input.mode === "none") {
+    // Written out, because a missing deploy.env means "use the global token".
+    await rm(deployKey, { force: true });
+    await writeFile(deployEnv, "GIT_AUTH_MODE=none\n", { mode: 0o600 });
+    return { site, mode: input.mode };
+  }
 
   if (input.mode === "https-token") {
     const token = Buffer.from(input.token, "utf8").toString("base64");
@@ -1096,13 +1317,301 @@ async function syncSiteEnv(site: SiteRow) {
     `HEALTHCHECK_PATH=${shellQuote(site.healthcheck_path ?? "/")}\n` +
     `SERVICE_PORT=8080\n`;
   await writeFile(envPath, body, { mode: 0o600 });
+  await syncManagedBuildFiles(site, siteDir);
+  await writeSiteHardening(site, siteDir);
+  await ensureSharedOwnership(site, siteDir);
+}
+
+const MANAGED_MARKER = "# Managed by someting";
+
+// Dockerfile and compose.yaml are copied from templates/<runtime>. Copies that
+// still start with the "Managed by someting" header follow the template on
+// every deploy/recreate, so template fixes (non-root user, per-site network)
+// reach existing sites; deleting the header keeps a hand-edited copy as is.
+async function syncManagedBuildFiles(site: SiteRow, siteDir: string) {
+  const templateDir = join(config.HOSTING_ROOT, "templates", site.runtime);
+  for (const file of ["Dockerfile", "compose.yaml"]) {
+    const template = await readFile(join(templateDir, file), "utf8").catch(() => null);
+    if (template === null) {
+      continue;
+    }
+    const target = join(siteDir, file);
+    const current = await readFile(target, "utf8").catch(() => null);
+    if (current !== null && !current.startsWith(MANAGED_MARKER)) {
+      continue;
+    }
+    const normalized = template.replace(/\r\n/g, "\n");
+    if (current !== normalized) {
+      await writeFile(target, normalized, { mode: 0o644 });
+    }
+  }
+}
+
+// The user each managed template runs as; /data (sites/<slug>/shared) must be
+// writable by it. html/static sites only serve files and never write /data.
+const RUNTIME_DATA_OWNER: Record<string, string> = { node: "1000:1000", python: "1000:1000", php: "33:33" };
+
+async function ensureSharedOwnership(site: SiteRow, siteDir: string) {
+  const owner = RUNTIME_DATA_OWNER[site.runtime];
+  const dockerfile = await readFile(join(siteDir, "Dockerfile"), "utf8").catch(() => "");
+  if (!owner || !dockerfile.startsWith(MANAGED_MARKER)) {
+    return;
+  }
+  const shared = join(siteDir, "shared");
+  await mkdir(shared, { recursive: true });
+  // Recursive on every run: a correct top directory can still hold files a
+  // root-run container wrote earlier. -h/-P: never follow symlinks a site may
+  // have planted in /data, so this root process only touches /data itself.
+  // -c lists what changed, so unchanged runs stay out of the activity log.
+  const result = await runCommand("chown", ["-R", "-h", "-P", "-c", owner, shared], 10 * 60 * 1000);
+  const changed = result.output.trim().split("\n").filter(Boolean).length;
+  if (result.code !== 0 || changed > 0) {
+    await recordActivity({
+      category: "site",
+      action: "Set data directory owner",
+      target: site.slug,
+      status: result.code === 0 ? "ok" : "error",
+      detail: result.code === 0 ? `${shared} -> ${owner} (${changed} entries)` : result.output.slice(-2000),
+    });
+  }
+}
+
+export function siteNetworkName(slug: string) {
+  return `site-${slug}-net`;
+}
+
+function sitePeers() {
+  return [
+    { container: config.CADDY_CONTAINER, alias: null },
+    { container: config.POSTGRES_CONTAINER, alias: "postgres" },
+  ];
+}
+
+async function containerNetworks(container: string): Promise<Set<string> | null> {
+  const result = await runCommand(
+    "docker",
+    ["inspect", "-f", "{{range $name, $net := .NetworkSettings.Networks}}{{$name}} {{end}}", container],
+    30_000,
+  );
+  if (result.code !== 0) {
+    return null;
+  }
+  return new Set(result.output.trim().split(/\s+/).filter(Boolean));
+}
+
+// Every site container sits on its own Docker network, shared only with Caddy
+// (to serve it) and Postgres (under its usual "postgres" name), so a
+// compromised site cannot reach the control plane, other sites or anything
+// else on the platform network. Docker keeps these attachments across
+// restarts but not when Caddy or Postgres is recreated, so this also runs at
+// startup and every 30 seconds. Idempotent; returns what it changed.
+export async function ensureSiteNetworks(onlySlugs?: string[]) {
+  const slugs =
+    onlySlugs ?? (await pool.query<{ slug: string }>("select slug from sites order by slug")).rows.map((row) => row.slug);
+  const changes: string[] = [];
+  if (slugs.length === 0) {
+    return changes;
+  }
+
+  const listed = await runCommand("docker", ["network", "ls", "--format", "{{.Name}}"], 30_000);
+  if (listed.code !== 0) {
+    throw new Error(`docker network ls failed: ${listed.output}`);
+  }
+  const existing = new Set(listed.output.trim().split(/\s+/).filter(Boolean));
+  for (const slug of slugs) {
+    const network = siteNetworkName(slug);
+    if (existing.has(network)) {
+      continue;
+    }
+    const created = await runCommand("docker", ["network", "create", "--label", `someting.site=${slug}`, network], 60_000);
+    if (created.code !== 0 && !/already exists/i.test(created.output)) {
+      throw new Error(`Could not create ${network}: ${created.output}`);
+    }
+    changes.push(`created ${network}`);
+  }
+
+  for (const peer of sitePeers()) {
+    const attached = await containerNetworks(peer.container);
+    if (!attached) {
+      throw new Error(`Container ${peer.container} not found; cannot attach it to site networks.`);
+    }
+    for (const slug of slugs) {
+      const network = siteNetworkName(slug);
+      if (attached.has(network)) {
+        continue;
+      }
+      const args = ["network", "connect", ...(peer.alias ? ["--alias", peer.alias] : []), network, peer.container];
+      const connected = await runCommand("docker", args, 60_000);
+      if (connected.code !== 0 && !/already exists/i.test(connected.output)) {
+        throw new Error(`Could not attach ${peer.container} to ${network}: ${connected.output}`);
+      }
+      changes.push(`attached ${peer.container} to ${network}`);
+    }
+  }
+  return changes;
+}
+
+async function removeSiteNetwork(slug: string) {
+  const network = siteNetworkName(slug);
+  for (const peer of sitePeers()) {
+    await runCommand("docker", ["network", "disconnect", "-f", network, peer.container], 60_000);
+  }
+  return runCommand("docker", ["network", "rm", network], 60_000);
+}
+
+export function startSiteNetworkReconciler(onError: (err: unknown) => void, onChange: (changes: string[]) => void) {
+  let running = false;
+  const timer = setInterval(async () => {
+    if (running) {
+      return;
+    }
+    running = true;
+    try {
+      const changes = await ensureSiteNetworks();
+      if (changes.length > 0) {
+        onChange(changes);
+      }
+    } catch (err) {
+      onError(err);
+    } finally {
+      running = false;
+    }
+  }, 30_000);
+  timer.unref();
+}
+
+const HARDENING_OVERRIDE = "compose.override.yaml";
+
+// Container hardening shared by every site. Existing sites keep the
+// compose.yaml they were provisioned with, so the hardening lives in a
+// compose.override.yaml that docker compose merges automatically (deploy,
+// recreate, rollback and restore all run compose from the site directory
+// without -f). It is regenerated on every deploy/recreate.
+//  - no-new-privileges: setuid binaries cannot escalate inside the container
+//  - pids_limit: a fork bomb or runaway spawner cannot exhaust host PIDs
+//  - mem_limit: one site cannot push the whole VPS into OOM
+//  - cap_drop: capabilities no web app needs (NET_RAW also stops raw-packet
+//    tricks against Caddy/Postgres on the site's network)
+async function writeSiteHardening(site: SiteRow, siteDir: string) {
+  const overridePath = join(siteDir, HARDENING_OVERRIDE);
+  const compose = await readFile(join(siteDir, "compose.yaml"), "utf8").catch(() => null);
+  // Only target the "app" service every template defines; a hand-written
+  // compose file with other service names is left alone.
+  if (compose !== null && !/^ {2}app:\s*$/m.test(compose)) {
+    await rm(overridePath, { force: true });
+    return;
+  }
+
+  const lines = [
+    "# Generated by someting (writeSiteHardening in src/platform.ts) on every",
+    "# deploy/recreate. Do not edit: changes are overwritten.",
+    "services:",
+    "  app:",
+    "    security_opt:",
+    "      - no-new-privileges:true",
+    "    cap_drop:",
+    "      - NET_RAW",
+    "      - MKNOD",
+    "      - SYS_CHROOT",
+    "      - SETFCAP",
+    "      - AUDIT_WRITE",
+    "    pids_limit: 1024",
+    "    mem_limit: 2g",
+  ];
+
+  if (site.runtime === "php") {
+    const hardeningDir = join(siteDir, "hardening");
+    await mkdir(hardeningDir, { recursive: true });
+    await writeFile(
+      join(hardeningDir, "php-security.ini"),
+      "; someting: production error handling, no version banner\n" +
+        "expose_php = Off\ndisplay_errors = Off\ndisplay_startup_errors = Off\nlog_errors = On\n",
+      { mode: 0o644 },
+    );
+    await writeFile(
+      join(hardeningDir, "apache-security.conf"),
+      "# someting: hide Apache version and OS\nServerTokens Prod\nServerSignature Off\nTraceEnable Off\n",
+      { mode: 0o644 },
+    );
+    lines.push(
+      "    volumes:",
+      "      - ./hardening/php-security.ini:/usr/local/etc/php/conf.d/zz-someting-security.ini:ro",
+      "      - ./hardening/apache-security.conf:/etc/apache2/conf-enabled/zz-someting-security.conf:ro",
+    );
+  }
+
+  await writeFile(overridePath, `${lines.join("\n")}\n`, { mode: 0o644 });
+}
+
+// Postgres grants CONNECT and TEMP on every database to PUBLIC by default, so
+// every site's role could log into every other site's database (and the
+// platform's own). Revoke that on startup for all existing databases. Owners
+// keep their implicit rights; any non-owner role that is connected right now
+// gets an explicit grant first so nothing in use breaks. Idempotent.
+export async function hardenDatabaseAccess() {
+  const client = await pool.connect();
+  const hardened: string[] = [];
+  try {
+    const dbs = await client.query<{ datname: string }>(
+      `select datname from pg_database
+       where not datistemplate and datname <> 'postgres'
+         and (has_database_privilege('public', oid, 'CONNECT') or has_database_privilege('public', oid, 'TEMPORARY'))`,
+    );
+    for (const { datname } of dbs.rows) {
+      const users = await client.query<{ usename: string }>(
+        `select distinct a.usename
+         from pg_stat_activity a
+         join pg_roles r on r.rolname = a.usename
+         join pg_database d on d.datname = a.datname
+         where a.datname = $1 and not r.rolsuper and r.oid <> d.datdba`,
+        [datname],
+      );
+      for (const { usename } of users.rows) {
+        const grant = await client.query<{ sql: string }>(
+          "select format('grant connect on database %I to %I', $1::text, $2::text) as sql",
+          [datname, usename],
+        );
+        await client.query(grant.rows[0].sql);
+      }
+      const revoke = await client.query<{ sql: string }>(
+        "select format('revoke connect, temporary on database %I from public', $1::text) as sql",
+        [datname],
+      );
+      await client.query(revoke.rows[0].sql);
+      hardened.push(datname);
+    }
+  } finally {
+    client.release();
+  }
+
+  if (hardened.length > 0) {
+    await recordActivity({
+      category: "database",
+      action: "Restrict database access",
+      detail: `Revoked PUBLIC connect/temp on: ${hardened.join(", ")}`,
+    });
+  }
+  return hardened;
 }
 
 async function writeCaddyRoute(slug: string, hostnames: string[]) {
   const sitesDir = join(config.HOSTING_ROOT, "caddy", "sites");
   await mkdir(sitesDir, { recursive: true });
 
+  // Baseline security headers. "?" only sets a header the app did not send
+  // itself, so a site can still choose its own policy. Server banners
+  // (Apache/PHP/Next.js/uvicorn versions) are stripped. Kept inline rather
+  // than as a Caddyfile snippet: the Caddyfile is a single-file bind mount, so
+  // a replaced copy is not seen by a running Caddy until it restarts.
   const body = `${hostnames.join(", ")} {
+	header {
+		?Strict-Transport-Security "max-age=31536000"
+		?X-Content-Type-Options "nosniff"
+		?Referrer-Policy "strict-origin-when-cross-origin"
+		?X-Frame-Options "SAMEORIGIN"
+		-Server
+		-X-Powered-By
+	}
 	encode zstd gzip
 	log {
 		output file /data/access-${slug}.log
@@ -1118,8 +1627,19 @@ async function writeCaddyPathRoute(slug: string) {
   const pathsDir = join(config.HOSTING_ROOT, "caddy", "paths");
   await mkdir(pathsDir, { recursive: true });
 
+  // Path routes are served from the admin host, i.e. the admin origin. The CSP
+  // sandbox gives the hosted page an opaque origin so its scripts cannot read
+  // admin pages or ride the admin session, and Set-Cookie is dropped so a
+  // hosted app cannot plant cookies on the admin host. Use a domain route for
+  // anything that needs cookies or same-origin storage.
   const body = `redir /sites/${slug} /sites/${slug}/
 handle_path /sites/${slug}/* {
+	header {
+		+Content-Security-Policy "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads"
+		-Set-Cookie
+		-Server
+		-X-Powered-By
+	}
 	reverse_proxy site-${slug}:8080
 }
 `;
@@ -1322,16 +1842,26 @@ export async function checkSiteHealth(slug: string, healthcheckPath = "/"): Prom
   let lastStatus: number | undefined;
 
   for (let i = 0; i < attempts; i++) {
-    try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(15_000) });
-      lastStatus = res.status;
-      if (res.ok) {
-        return { ok: true as const, status: res.status };
-      }
-      lastError = `HTTP ${res.status}`;
-    } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err);
+    // Probe from inside the Caddy container: it shares every site's network,
+    // the control plane deliberately does not. busybox wget follows redirects,
+    // prints each status line with -S and exits non-zero on 4xx/5xx.
+    const probe = await runCommand(
+      "docker",
+      ["exec", config.CADDY_CONTAINER, "wget", "-q", "-S", "-O", "/dev/null", "-T", "15", url],
+      30_000,
+    );
+    const statuses = [...probe.output.matchAll(/HTTP\/\d(?:\.\d)?\s+(\d{3})/g)].map((match) => Number(match[1]));
+    const status = statuses.length > 0 ? statuses[statuses.length - 1] : undefined;
+    if (status !== undefined) {
+      lastStatus = status;
     }
+    if (probe.code === 0) {
+      return { ok: true as const, status: status ?? 200 };
+    }
+    lastError =
+      status !== undefined
+        ? `HTTP ${status}`
+        : probe.output.trim().split("\n").pop() || `health probe exited with ${probe.code}`;
     if (i < attempts - 1) {
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
@@ -1346,6 +1876,7 @@ async function updateSiteHealth(siteId: string | number, health: HealthCheckResu
      set last_health_status = $1,
          last_health_checked_at = now(),
          last_health_error = $2,
+         stopped_at = null,
          updated_at = now()
      where id = $3`,
     [health.ok ? "healthy" : "unhealthy", health.ok ? null : formatHealthError(health), siteId],
@@ -1364,6 +1895,7 @@ async function restorePreviousRelease(slug: string, previousCurrent: string | nu
     return false;
   }
   await runCommand("ln", ["-sfn", previousCurrent, join(siteDir, "current")]);
+  await ensureSiteNetworks([slug]);
   const up = await runCommand(
     "docker",
     ["compose", "--env-file", siteEnv, "-p", `site-${slug}`, "up", "-d", "--remove-orphans"],
@@ -1423,6 +1955,7 @@ export async function rollbackSiteBySlug(slug: string, releaseId: string) {
   }
 
   const siteEnv = join(siteDir, "site.env");
+  await ensureSiteNetworks([site.slug]);
   const up = await runCommand(
     "docker",
     ["compose", "--env-file", siteEnv, "-p", `site-${slug}`, "up", "-d", "--remove-orphans"],
@@ -1487,8 +2020,22 @@ export async function getBackupStatus(): Promise<BackupStatus> {
   }
   files.sort((a, b) => b.modifiedAt.getTime() - a.modifiedAt.getTime());
 
+  // The nightly job writes one dump per database plus postgres-globals-*;
+  // report the platform database's dump, falling back to any database dump.
+  const isDump = (file: BackupFileInfo) =>
+    file.name.startsWith("postgres-") &&
+    !file.name.startsWith("postgres-globals-") &&
+    (file.name.endsWith(".sql.gz") || file.name.endsWith(".dump"));
+  const platformDb = (() => {
+    try {
+      return decodeURIComponent(new URL(config.DATABASE_URL).pathname.slice(1));
+    } catch {
+      return "";
+    }
+  })();
   const latestPostgres =
-    files.find((file) => file.name.startsWith("postgres-") && (file.name.endsWith(".sql.gz") || file.name.endsWith(".dump"))) ??
+    (platformDb ? files.find((file) => isDump(file) && file.name.startsWith(`postgres-${platformDb}-`)) : undefined) ??
+    files.find(isDump) ??
     null;
 
   const stale = !latestPostgres || Date.now() - latestPostgres.modifiedAt.getTime() > 36 * 60 * 60 * 1000;
@@ -1498,6 +2045,35 @@ export async function getBackupStatus(): Promise<BackupStatus> {
     .catch(() => "No backup log yet.");
 
   return { backupDir, files, latestPostgres, backupLogTail, stale };
+}
+
+/** At most one alert an hour, however often the status is looked at. */
+export async function alertIfBackupStale(backup: BackupStatus) {
+  if (!backup.stale) {
+    return;
+  }
+  await sendAlert(
+    {
+      level: "warning",
+      title: "Backup may be stale",
+      message: backup.latestPostgres
+        ? `Latest Postgres backup is older than 36 hours (${backup.latestPostgres.name})`
+        : "No Postgres backup files found on the VPS",
+      target: "postgres",
+    },
+    "backup-stale",
+  );
+}
+
+/** Used share of the disk that holds the sites, as df reports it. */
+export async function getHostingDiskUsage() {
+  const info = await statfs(config.HOSTING_ROOT).catch(() => null);
+  if (!info) {
+    return null;
+  }
+  const used = info.blocks - info.bfree;
+  const usable = used + info.bavail;
+  return usable > 0 ? { percent: Math.ceil((used / usable) * 100), freeBytes: info.bavail * info.bsize } : null;
 }
 
 export async function getSiteRuntimeStats(): Promise<SiteRuntimeStat[]> {
@@ -1577,19 +2153,7 @@ export async function getObservabilitySummary(): Promise<ObservabilitySummary> {
     }),
   );
 
-  if (backup.stale) {
-    await sendAlert(
-      {
-        level: "warning",
-        title: "Backup may be stale",
-        message: backup.latestPostgres
-          ? `Latest Postgres backup is older than 36 hours (${backup.latestPostgres.name})`
-          : "No Postgres backup files found on the VPS",
-        target: "postgres",
-      },
-      "backup-stale",
-    );
-  }
+  await alertIfBackupStale(backup);
 
   return {
     sites,
