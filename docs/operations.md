@@ -86,7 +86,7 @@ If reclaiming is not enough, add or migrate to a volume as above.
 
 ## Backups
 
-`backup-postgres.sh` creates compressed PostgreSQL dumps in `/srv/hosting/backups`. Copy that directory off-server with Hetzner Storage Box, S3-compatible storage, restic, rclone, or another backup tool.
+`backup-postgres.sh` creates compressed PostgreSQL dumps in `/srv/hosting/backups`. `deploy/backup-offsite.ps1` copies the newest dumps and the site files to a Windows PC every day (see `docs/backup.md`). For a copy that does not depend on that PC, use Hetzner Storage Box, S3-compatible storage, restic, rclone, or another backup tool.
 
 Minimum backup set:
 
