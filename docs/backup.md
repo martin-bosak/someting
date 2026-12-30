@@ -1,9 +1,65 @@
 # Backups
 
+## Daily off-site copy
+
+`deploy/backup-offsite.ps1` copies what cannot be rebuilt from the VPS to
+`_BACKUP/daily/<stamp>/` on this PC:
+
+- `databases/`: the newest nightly dump of every database, plus the roles
+  (`postgres-globals-*`), checked against the VPS copies
+- `site-files.tar.gz`: every site's `shared/` folder (the `/data` mount)
+
+It streams over SSH, so it needs no free space on the VPS, and keeps the newest
+14 backups (`-Keep`). A folder ending in `.partial` is an unfinished run. If a run
+fails, or the VPS has no dump from the last 36 hours, Windows shows a
+notification and the reason is in `_BACKUP/daily/backup.log`.
+
+It does not contain site code (that is in Git) or the sites' environment
+settings. Keep those separately.
+
+The Windows scheduled task **Someting off-site backup** runs it every day at
+09:00, or as soon as the PC is on after a missed run:
+
+```powershell
+Start-ScheduledTask -TaskName "Someting off-site backup"      # run it now
+Get-ScheduledTaskInfo -TaskName "Someting off-site backup"    # last result, 0 = OK
+```
+
+### Restoring it
+
+Tested on 2026-12-30: all 13 databases restored with every row, and the site
+files matched the VPS.
+
+A dump does not record who owns the database itself, so create it with its owner
+first. Otherwise the site cannot connect to it. The owner has the same name as
+the database, except `watches`, which belongs to `watches_app`.
+
+```bash
+# On a new server only: restore the roles first ("someting already exists" is fine)
+gunzip -c postgres-globals-*.sql.gz | docker exec -i someting-postgres-1 psql -U someting -d postgres
+
+# One database. It must not exist yet: rename a damaged one instead of dropping it.
+docker exec someting-postgres-1 psql -U someting -d postgres \
+  -c 'create database "<db>" owner "<owner>"' \
+  -c 'revoke connect, temporary on database "<db>" from public'
+gunzip -c postgres-<db>-*.sql.gz | docker exec -i someting-postgres-1 psql -U someting -d <db> -v ON_ERROR_STOP=1
+
+# Site files (top-level folders are the site names)
+tar -xzf site-files.tar.gz -C /srv/hosting/sites <slug>/shared
+```
+
+Stop the site before restoring and start it again afterwards.
+
+## Full snapshot (manual)
+
+> Limits: this script dumps only the platform's own database, not the sites'
+> databases, and it builds the site-code archive in the VPS's `/tmp`. Check that
+> the VPS has enough free space first, or pass `-SkipDeployed`.
+
 `deploy/backup-platform.ps1` runs from your local Windows host and pulls a full
 snapshot of the VPS into a timestamped folder under `_BACKUP/` (git-ignored).
 
-## What it captures
+### What it captures
 
 ```
 _BACKUP/2026-06-09_140300/
@@ -27,7 +83,7 @@ _BACKUP/2026-06-09_140300/
    Caddy config and certificates.
 3. **Mounted volumes** are each site's `shared/` directory, one tarball per site.
 
-## Usage
+### Usage
 
 ```powershell
 # Full backup (uses SOMETING_VPS_HOST / _USER / _SSH_KEY, defaults baked in)
@@ -45,7 +101,7 @@ Or run the VS Code task **"Someting: Backup platform to local _BACKUP"**.
 A local `pg_dump` (PostgreSQL 16+ client) gives the most portable dump. Without
 it the script still works via the in-container fallback.
 
-## Restore
+### Restore
 
 Postgres (custom-format dump, over the same tunnel):
 
